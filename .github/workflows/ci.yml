@@ -31,7 +31,7 @@ jobs:
     name: Rust build and lints
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -39,7 +39,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -63,7 +63,7 @@ jobs:
     name: C++ worker against IDA 9.5.0 SDK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -88,7 +88,7 @@ jobs:
         run: test -x worker/build-linux/ida_mcp_worker
 
       - name: Upload worker
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: worker-linux-9.5
           path: worker/build-linux/ida_mcp_worker
@@ -98,7 +98,7 @@ jobs:
     name: C++ worker on Windows (MSVC)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Clone the public IDA 9.5.0 SDK
         shell: pwsh
@@ -133,7 +133,7 @@ jobs:
           if ($size -lt 100000) { throw "artifact is implausibly small: $size bytes" }
 
       - name: Upload worker
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: worker-windows
           path: worker/build/Release/ida_mcp_worker.exe
@@ -143,7 +143,7 @@ jobs:
     name: Rust on Windows (MSVC target)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -160,17 +160,17 @@ jobs:
     name: Coordinator suite (mock worker)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -195,14 +195,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: [rust, worker, worker-windows, rust-windows, coordinator]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -213,7 +213,7 @@ jobs:
           sudo apt-get install -y ninja-build
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
