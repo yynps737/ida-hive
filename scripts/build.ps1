@@ -106,13 +106,13 @@ $c11Files = @(
     "worker\c11\ih_main.c",
     "worker\c11\ih_kernels_ref.c"
 )
-& cl /nologo /TC /std:c11 /O2 /MD /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iworker\c11 /c $c11Files "/Fo:$Build\"
+& cl /nologo /TC /std:c11 /O2 /GL /MD /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iworker\c11 /c $c11Files "/Fo:$Build\"
 if ($LASTEXITCODE -ne 0) { throw "C11 compilation failed" }
 
 if (-not $SkipTests) {
-    & cl /nologo /TC /std:c11 /O2 /MD /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iworker\c11 /c worker\tests\test_c11_asm.c "/Fo:$Build\"
+    & cl /nologo /TC /std:c11 /O2 /GL /MD /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iworker\c11 /c worker\tests\test_c11_asm.c "/Fo:$Build\"
     if ($LASTEXITCODE -ne 0) { throw "test_c11_asm compilation failed" }
-    & link /nologo "/OUT:$Build\test_c11_asm.exe" `
+    & link /nologo /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO "/OUT:$Build\test_c11_asm.exe" `
         "$Build\ih_arena.obj" "$Build\ih_buf.obj" "$Build\ih_json.obj" `
         "$Build\ih_regex.obj" "$Build\ih_validate.obj" "$Build\ih_kernels_ref.obj" `
         "$Build\test_c11_asm.obj" "$Build\kernels.obj"
@@ -129,10 +129,10 @@ $abiFiles = @(
     "worker\abi\abi_types_flow.cpp",
     "worker\abi\abi_plugins.cpp"
 )
-& cl /nologo /TP /std:c++17 /O2 /MD /EHs /Zc:wchar_t /Zc:inline /utf-8 `
-    /W4 /we4996 /wd4244 /wd4267 /wd4146 /wd4018 /wd4200 /wd4201 /wd4324 `
+& cl /nologo /TP /std:c++17 /O2 /GL /MD /EHs /Zc:wchar_t /Zc:inline /utf-8 `
+    /W4 /WX /we4996 /external:W0 /external:I"$SdkInc" /external:I"$IdaSdk" `
     /D__NT__ /D__EA64__=1 /DIDALIB_IMPL /D_CRT_SECURE_NO_WARNINGS `
-    /Iworker\c11 /Iworker\abi /I"$SdkInc" /I"$IdaSdk" `
+    /Iworker\c11 /Iworker\abi `
     /c $abiFiles "/Fo:$Build\"
 if ($LASTEXITCODE -ne 0) { throw "IDA 9.5 ABI bridge compilation failed" }
 
@@ -145,7 +145,7 @@ $workerObjs = @(
     "$Build\abi_types_flow.obj", "$Build\abi_plugins.obj"
 )
 $workerOut = Join-Path $Build "ida_mcp_worker.exe"
-& link /nologo "/OUT:$workerOut" $workerObjs $IdalibLib $IdaLib shell32.lib
+& link /nologo /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO "/OUT:$workerOut" $workerObjs $IdalibLib $IdaLib shell32.lib
 if ($LASTEXITCODE -ne 0) { throw "ida_mcp_worker.exe link failed" }
 
 Set-Content -Path (Join-Path $Build "worker-path.txt") -Value $workerOut -NoNewline

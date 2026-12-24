@@ -11,6 +11,17 @@ pub struct OutputPlan {
     target: PathBuf,
 }
 
+fn collision_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 pub fn plan_outputs(paths: &[String], output_dir: Option<&str>) -> Vec<Result<OutputPlan, String>> {
     if let Some(dir) = output_dir {
         if let Err(e) = std::fs::create_dir_all(dir) {
@@ -50,16 +61,16 @@ pub fn plan_outputs(paths: &[String], output_dir: Option<&str>) -> Vec<Result<Ou
         })
         .collect();
 
-    let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for plan in plans.iter().flatten() {
-        *counts.entry(plan.target.clone()).or_insert(0) += 1;
+        *counts.entry(collision_key(&plan.target)).or_insert(0) += 1;
     }
 
     plans
         .into_iter()
         .map(|plan| {
             let plan = plan?;
-            if counts[&plan.target] > 1 {
+            if counts[&collision_key(&plan.target)] > 1 {
                 return Err(format!(
                     "Output collision: multiple inputs target {}. Use separate output directories.",
                     plan.reported_path
@@ -155,6 +166,24 @@ mod tests {
         assert!(Path::new(&published).is_file());
         let dup_err = staged.publish().unwrap_err();
         assert!(dup_err.contains("already exists"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_case_insensitive_collisions_on_windows() {
+        let base = std::env::temp_dir().join(format!("ida-hive-case-test-{}", uuid_v4()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let f1 = dir_a.join("Target.bin").to_string_lossy().into_owned();
+        let f2 = dir_b.join("target.bin").to_string_lossy().into_owned();
+
+        let plans = plan_outputs(&[f1, f2], Some(&out_dir.to_string_lossy()));
+        assert!(plans[0].as_ref().err().is_some_and(|e| e.contains("collision")));
+        assert!(plans[1].as_ref().err().is_some_and(|e| e.contains("collision")));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

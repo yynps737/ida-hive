@@ -28,8 +28,15 @@ void ih_proto_init_stdio(void)
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+    setvbuf(stdin, NULL, _IOFBF, 65536);
     setvbuf(stdout, NULL, _IOFBF, 65536);
 }
+
+#ifdef _WIN32
+#define IH_GETC(f) _fgetc_nolock(f)
+#else
+#define IH_GETC(f) fgetc(f)
+#endif
 
 void ih_log(const char *fmt, ...)
 {
@@ -123,7 +130,7 @@ static int read_line_buf(ih_buf_t *line, int *too_long)
     ih_buf_clear(line);
     *too_long = 0;
     int ch;
-    while ((ch = fgetc(stdin)) != EOF) {
+    while ((ch = IH_GETC(stdin)) != EOF) {
         if (ch == '\n') {
             if (line->len > 0 && line->data[line->len - 1] == '\r') {
                 line->len--;
@@ -134,12 +141,12 @@ static int read_line_buf(ih_buf_t *line, int *too_long)
         if (line->len >= IH_MAX_LINE_BYTES) {
             *too_long = 1;
             /* Drain remainder of oversized line */
-            while ((ch = fgetc(stdin)) != EOF && ch != '\n') {}
+            while ((ch = IH_GETC(stdin)) != EOF && ch != '\n') {}
             return 1;
         }
         if (ih_buf_putc(line, (char)ch) != 0) {
             *too_long = 1;
-            while ((ch = fgetc(stdin)) != EOF && ch != '\n') {}
+            while ((ch = IH_GETC(stdin)) != EOF && ch != '\n') {}
             return 1;
         }
     }

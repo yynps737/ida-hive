@@ -8,12 +8,16 @@
 extern "C" {
 #endif
 
+#ifdef __cplusplus
+typedef struct ih_arena_block ih_arena_block_t;
+#else
 typedef struct ih_arena_block {
     struct ih_arena_block *next;
     size_t cap;
     size_t used;
     unsigned char data[];
 } ih_arena_block_t;
+#endif
 
 typedef struct ih_arena {
     ih_arena_block_t *head;

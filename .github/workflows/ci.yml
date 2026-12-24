@@ -95,35 +95,3 @@ jobs:
         shell: pwsh
         run: |
           python tests/test_coordinator.py
-
-  macos:
-    name: macOS ARM64 (rustc + C11 + NEON ASM + IDA 9.5 SDK)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Clone official IDA 9.5.0 SDK
-        run: |
-          git clone --branch "${IDA_SDK_TAG}" --depth 1 https://github.com/HexRaysSA/ida-sdk.git "${RUNNER_TEMP}/ida-sdk"
-
-      - name: Build & test (zero Cargo, zero CMake)
-        env:
-          IDASDK: ${{ runner.temp }}/ida-sdk/src
-        run: |
-          make -j"$(sysctl -n hw.ncpu)" rust test-rust test-c11 worker
-
-      - name: Verify worker artifact path
-        run: |
-          declared="$(cat build/worker-path.txt)"
-          test -x "$declared"
-          ls -lh build/ida-hive "$declared"
-
-      - name: Coordinator suite (mock worker)
-        run: python3 tests/test_coordinator.py

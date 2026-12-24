@@ -61,6 +61,20 @@ fn kill_child(child: &Arc<Mutex<Option<Child>>>) {
     }
 }
 
+fn remove_dir_with_retry(path: &std::path::Path) {
+    for attempt in 0..10 {
+        if !path.exists() {
+            return;
+        }
+        if std::fs::remove_dir_all(path).is_ok() {
+            return;
+        }
+        if attempt + 1 < 10 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 fn write_commands<W: Write>(
     mut writer: W,
     rx: BoundedReceiver<QueuedCommand>,
@@ -152,7 +166,7 @@ pub struct Slot {
     pub path: String,
     db_dir: PathBuf,
     child: Arc<Mutex<Option<Child>>>,
-    job: Option<ChildJob>,
+    job: Mutex<Option<ChildJob>>,
     pending: PendingMap,
     next_id: AtomicU64,
     stdin_tx: StdinHolder,
@@ -169,7 +183,7 @@ impl Slot {
             path,
             db_dir,
             child: Arc::new(Mutex::new(None)),
-            job: ChildJob::new_kill_on_close(),
+            job: Mutex::new(ChildJob::new_kill_on_close()),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             stdin_tx: StdinHolder::new(),
@@ -196,16 +210,23 @@ impl Slot {
             format!("Failed to create db dir {}: {}", self.db_dir.display(), e)
         })?;
 
-        let mut child = Command::new(worker_exe)
-            .arg(&self.path)
+        let mut cmd = Command::new(worker_exe);
+        cmd.arg(&self.path)
             .arg(&self.db_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn worker '{worker_exe}': {e}"))?;
 
-        if let Some(job) = &self.job {
+        if let Some(job) = self.job.lock().expect("job lock poisoned").as_ref() {
             job.assign_pid(child.id());
         }
 
@@ -479,9 +500,11 @@ impl Slot {
                 let _ = c.wait();
             }
         }
+        // Drop Kill-On-Close Job Object handle immediately to reap any descendants.
+        let _ = self.job.lock().expect("job lock poisoned").take();
         fail_pending(&self.pending, "Worker stopped");
         self.permit.lock().expect("permit lock poisoned").take();
-        let _ = std::fs::remove_dir_all(&self.db_dir);
+        remove_dir_with_retry(&self.db_dir);
         log_info!("Worker stopped slot={}", self.id);
         Ok(())
     }
@@ -494,7 +517,10 @@ impl Drop for Slot {
                 let _ = c.kill();
             }
         }
-        let _ = std::fs::remove_dir_all(&self.db_dir);
+        if let Ok(mut job) = self.job.try_lock() {
+            let _ = job.take();
+        }
+        remove_dir_with_retry(&self.db_dir);
     }
 }
 

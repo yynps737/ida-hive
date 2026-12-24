@@ -35,24 +35,24 @@ MCP Client (Claude / Codex / Antigravity)
 
 ## Verified v2.0.0 → v3.0.0 Footprint & Speed
 
-Measured on Windows x64 (MSVC `19.51.36256`, `rustc 1.97.1`, IDA Pro `9.5.261026`):
+Measured on Windows x64 (MSVC `19.51.36256` `/GL /LTCG /W4 /WX`, `rustc 1.97.1 -D warnings`, IDA Pro `9.5.261026`):
 
 | Metric | v2.0.0 | v3.0.0 | Improvement |
 |--------|--------|--------|-------------|
-| Coordinator binary | 6.47 MB | **576.5 KB** | **11.5x smaller** |
-| Worker binary | ~1.2 MB | **364.0 KB** | **3.3x smaller** |
-| Combined total | ~7.7 MB | **940.5 KB** | **< 1 MB total** |
+| Coordinator binary | 6.47 MB | **575.0 KB** | **11.5x smaller** |
+| Worker binary | ~1.2 MB | **513.5 KB** | **2.3x smaller** |
+| Combined total | ~7.7 MB | **1.06 MB** | **7.2x smaller** |
 | `tools/list` schema | 69,619 B (~17,405 tok) | **33,585 B (~8,396 tok)** | **-51.8% tokens** |
 | Third-party libraries | rmcp, tokio, serde, nlohmann/json... | **0** | **100% eliminated** |
-| `json_scan_plain` (C11 vs SSE2 ASM) | — | 2,019 → **7,451 MB/s** | **3.69x** |
-| `hex_encode` (C11 vs SSE2 ASM) | — | 1,079 → **4,708 MB/s** | **4.36x** |
-| `hex_decode` (C11 vs SSE2 ASM) | — | 1,122 → **6,623 MB/s** | **5.91x** |
-| ReDoS `^(a+)+b$` on 199 `'a'`s | backtracking risk | **0.007 ms** (NFA) | **O(N·M) linear** |
+| `json_scan_plain` (C11 vs SSE2 ASM) | — | 2,451 → **8,923 MB/s** | **3.64x** |
+| `hex_encode` (C11 vs SSE2 ASM) | — | 1,101 → **4,574 MB/s** | **4.15x** |
+| `hex_decode` (C11 vs SSE2 ASM) | — | 1,300 → **8,054 MB/s** | **6.19x** |
+| ReDoS `^(a+)+b$` on 199 `'a'`s | backtracking risk | **0.004 ms** (NFA) | **O(N·M) linear** |
 
 ## Platform Status
 
-- **Windows x64**: Built with `scripts/build.ps1` (`rustc` + MSVC C11 + `ml64` SSE2 + C++17 IDA 9.5 ABI shim) and verified live end-to-end against IDA Pro `9.5.261026`.
-- **Linux x64 & macOS ARM64**: Built with `Makefile` (`make rust test-rust test-c11 worker`) in `.github/workflows/ci.yml` against the official `v9.5.0-release` SDK.
+- **Windows x64 (primary)**: Built with `scripts/build.ps1` (`rustc -D warnings` + MSVC C11 `/GL /W4 /WX` + `ml64` SSE2 + C++17 IDA 9.5 ABI shim `/GL /W4 /WX /we4996 /external:W0`, `/LTCG /OPT:REF /OPT:ICF`), **0 warnings**, `CREATE_NO_WINDOW`, immediate Job Object teardown, NTFS retry cleanup, case-insensitive batch collision checks, and verified live end-to-end across all 9 test suites against IDA Pro `9.5.261026`.
+- **Linux x64 & macOS ARM64**: `Makefile` + GAS SIMD kernels (`kernels_x64_sysv.S` / `kernels_arm64.S`) stay intact in the repo; `.github/workflows/ci.yml` runs Windows x64 and Linux x64 on every push for fast, reliable CI.
 - **Honest runtime note**: Apple `kc_*` and `dsc_*` positive runtime tests require real Apple kernelcache/dyld shared cache fixtures; on Windows plain PE fixtures only negative probes (`is_kernelcache: false`, `is_shared_cache: false`) are exercised. Real compiled `.efi` (UEFI) and Dalvik `.dex` (class model) fixtures are tested live.
 
 ## Tools

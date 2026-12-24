@@ -117,6 +117,8 @@ def build_test_pe(tmp_dir: Path) -> Path:
         "const wchar_t g_wide[] = L\"IDA_HIVE_UTF16_MARKER\";\n"
         "const char g_ascii[] = \"IDA_HIVE_ASCII_MARKER_12345\";\n"
         "extern \"C\" volatile uint32_t g_magic = 0x12345678u;\n"
+        "extern \"C\" volatile int32_t g_neg = -42;\n"
+        "extern \"C\" { volatile uint8_t g_bss_pad[65536]; volatile uint8_t g_bss[64]; }\n"
         "extern \"C\" __declspec(noinline) int helper_leaf(int x) { return x * 3 + 1; }\n"
         "extern \"C\" __declspec(noinline) int sparse_sw(int x) {\n"
         "  switch (x) {\n"
@@ -136,7 +138,7 @@ def build_test_pe(tmp_dir: Path) -> Path:
         "  catch (const std::exception&) { return -1; }\n"
         "}\n"
         "extern \"C\" __declspec(dllexport) int exported_entry(int x) {\n"
-        "  return try_fn(x) + (int)(g_wide[0] + g_ascii[0] + (g_magic & 0xFF));\n"
+        "  return try_fn(x) + (int)(g_wide[0] + g_ascii[0] + (g_magic & 0xFF) + g_neg + g_bss_pad[0] + g_bss[0]);\n"
         "}\n"
         "int main(int argc, char **argv) { (void)argv; return exported_entry(argc); }\n",
         encoding="utf-8",
@@ -358,10 +360,21 @@ def run_all():
             assert_("IDA_HIVE_UTF16_MARKER" in gs_auto["string"] and gs_auto["encoding"] == "utf16", gs_auto)
             print("  ok  get_string reads UTF-16LE string (explicit + auto)")
 
-            # get_global_value endianness field
+            # get_global_value endianness, signed extension, and uninitialized .bss
             gv = mcp.tool("get_global_value", session_id=sid, target="g_magic")
-            assert_(gv["big_endian"] is False and gv["value"] == 0x12345678, gv)
-            print(f"  ok  get_global_value respects endianness (value=0x{gv['value']:X})")
+            assert_(gv["big_endian"] is False and gv["value"] == 0x12345678 and gv["has_value"] is True, gv)
+            gn = mcp.tool("get_global_value", session_id=sid, target="g_neg")
+            assert_(gn["has_value"] is True and gn["value"] == -42, gn)
+            gb = mcp.tool("get_global_value", session_id=sid, target="g_bss")
+            assert_(gb["has_value"] is False and gb["value"] is None, gb)
+            print(f"  ok  get_global_value (endian=LE, u32=0x{gv['value']:X}, i32={gn['value']}, bss=has_value:False)")
+
+            # find_bytes uniqueness across segments/holes + xrefs rejecting empty direction
+            fb = mcp.tool("find_bytes", session_id=sid, hex="48 89 5C 24", limit=200)
+            fb_eas = [m["ea"] for m in fb["matches"]]
+            assert_(len(fb_eas) > 0 and len(fb_eas) == len(set(fb_eas)), f"duplicate find_bytes EAs: {fb}")
+            mcp.tool_expect_err("xrefs", session_id=sid, ea=exp_ea, direction="")
+            print(f"  ok  find_bytes unique ({len(fb_eas)} hits, 0 dupes) & xrefs rejects empty direction")
 
             # New get_comment + set_comment(append) + pseudocode comment
             mcp.tool("set_comment", session_id=sid, ea=exp_ea, comment="first")
