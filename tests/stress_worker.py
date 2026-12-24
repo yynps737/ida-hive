@@ -38,18 +38,14 @@ NO_MUTATE = {"save_idb", "patch_bytes", "put_int", "apply_signature", "export_li
 # one call. The bound is forced down rather than the command skipped.
 BOUNDED = {
     "wait_analysis": {"max_seconds": 1},
-    "decompile_recursive": {"max_funcs": 2, "max_depth": 1, "timeout_ms": 5000},
+    "decompile": {"max_depth": 1, "max_funcs": 2, "timeout_ms": 5000},
 }
 
 
 def discover_commands():
-    """Command names, taken from the registration tables in the worker sources."""
-    names = set()
-    table = re.compile(r'\{\s*"([a-z_]+)"\s*,\s+cmd_[a-z_]+\s*\}')
-    for path in (ROOT / "worker" / "src" / "commands").glob("cmd_*.cpp"):
-        names.update(table.findall(path.read_text()))
-    inline = re.compile(r'register_command\("([a-z_]+)"')
-    names.update(inline.findall((ROOT / "worker" / "src" / "main.cpp").read_text()))
+    """Command names, taken from the registration table in worker/c11/ih_commands.c."""
+    table = re.compile(r'\{\s*"([a-z0-9_]+)",\s*cmd_[a-z0-9_]+\s*\}')
+    names = set(table.findall((ROOT / "worker" / "c11" / "ih_commands.c").read_text(encoding="utf-8")))
     return sorted(names - SKIP_ENTIRELY)
 
 

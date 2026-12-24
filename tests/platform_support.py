@@ -13,22 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def default_server():
     if sys.platform == "win32":
-        candidates = (
-            ROOT / "target" / "x86_64-pc-windows-msvc" / "release" / "ida-hive.exe",
-            ROOT / "target" / "release" / "ida-hive.exe",
-        )
-        for c in candidates:
-            if c.exists():
-                return c
-        return candidates[0]
-    return ROOT / "target" / "release" / "ida-hive"
+        return ROOT / "build" / "ida-hive.exe"
+    return ROOT / "build" / "ida-hive"
 
 
 def default_worker():
     if sys.platform == "win32":
-        return ROOT / "worker" / "build" / "Release" / "ida_mcp_worker.exe"
-    build = "build-macos" if sys.platform == "darwin" else "build-linux"
-    return ROOT / "worker" / build / "ida_mcp_worker"
+        return ROOT / "build" / "ida_mcp_worker.exe"
+    return ROOT / "build" / "ida_mcp_worker"
 
 
 def has_runtime(ida_path):

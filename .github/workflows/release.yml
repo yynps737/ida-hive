@@ -6,7 +6,7 @@ on:
       tag:
         description: Git tag to package and attach to a release
         required: true
-        default: v2.0.0
+        default: v3.0.0
   push:
     tags:
       - "v*"
@@ -21,10 +21,8 @@ env:
 jobs:
   build-linux:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ env.RELEASE_TAG }}
@@ -32,40 +30,23 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
-
       - name: Clone IDA 9.5.0 SDK
         run: |
           git clone --branch "${IDA_SDK_TAG}" --depth 1 https://github.com/HexRaysSA/ida-sdk.git "${RUNNER_TEMP}/ida-sdk"
 
-      - name: Build Linux worker
+      - name: Build Linux release (zero Cargo, zero CMake)
+        env:
+          IDASDK: ${{ runner.temp }}/ida-sdk/src
         run: |
-          # IDASDK must name the directory holding include/, which in a git checkout
-          # is <root>/src. Passing the root leaves find_package resolving includes
-          # against a path that does not exist.
-          export IDASDK="${RUNNER_TEMP}/ida-sdk/src"
-          export IDABIN="$IDASDK/lib/x64_linux_64"
-          cmake -S worker -B worker/build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build worker/build-linux
-
-      - name: Rust lints
-        run: cargo clippy --release --all-targets --locked
-
-      - name: Build Linux server
-        run: cargo build --release
+          make -j"$(nproc)" rust test-rust test-c11 worker
 
       - name: Package Linux release
         run: |
           asset_base="ida-hive-${RELEASE_TAG}-linux-x64"
           pkg_root="${RUNNER_TEMP}/${asset_base}"
           mkdir -p "${pkg_root}"
-          install -m 0755 target/release/ida-hive "${pkg_root}/ida-hive"
-          # The build records where the binary landed; a hard-coded path here would
-          # drift the moment the output directory changes.
-          install -m 0755 "$(cat worker/build-linux/worker-path.txt)" "${pkg_root}/ida_mcp_worker"
+          install -m 0755 build/ida-hive "${pkg_root}/ida-hive"
+          install -m 0755 "$(cat build/worker-path.txt)" "${pkg_root}/ida_mcp_worker"
           install -m 0644 README.md LICENSE tests/live/test_smoke.py tests/live/test_batch.py "${pkg_root}/"
           cat > "${pkg_root}/ida-hive-linux-wrapper.sh" <<'SH'
           #!/usr/bin/env bash
@@ -90,10 +71,8 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
-
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ env.RELEASE_TAG }}
@@ -108,20 +87,12 @@ jobs:
         run: |
           git clone --branch "$env:IDA_SDK_TAG" --depth 1 https://github.com/HexRaysSA/ida-sdk.git "$env:RUNNER_TEMP\ida-sdk"
 
-      - name: Build Windows worker
+      - name: Build Windows release (zero Cargo, zero CMake)
         shell: pwsh
+        env:
+          IDASDK: ${{ runner.temp }}\ida-sdk\src
         run: |
-          # Same as Linux: point at <root>/src, and at the platform's import
-          # libraries, which live under a per-target directory.
-          $env:IDASDK = "$env:RUNNER_TEMP\ida-sdk\src"
-          $env:IDABIN = "$env:IDASDK\lib\x64_win_64"
-          cmake -S worker -B worker/build
-          cmake --build worker/build --config Release
-
-      - name: Build Windows server
-        shell: pwsh
-        run: |
-          cargo build --release --target x86_64-pc-windows-msvc
+          ./scripts/build.ps1 -IdaSdk "$env:IDASDK"
 
       - name: Package Windows release
         shell: pwsh
@@ -129,11 +100,8 @@ jobs:
           $assetBase = "ida-hive-$env:RELEASE_TAG-windows-x64"
           $pkgRoot = Join-Path $env:RUNNER_TEMP $assetBase
           New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/ida-hive.exe $pkgRoot
-          # Multi-config generators put the binary under a per-config directory, so
-          # the path comes from the build rather than being assumed here.
-          $workerExe = Get-Content worker/build/worker-path-Release.txt -Raw
-          Copy-Item $workerExe.Trim() $pkgRoot
+          Copy-Item build/ida-hive.exe $pkgRoot
+          Copy-Item (Get-Content build/worker-path.txt -Raw).Trim() $pkgRoot
           Copy-Item README.md, LICENSE, tests/live/test_smoke.py, tests/live/test_batch.py $pkgRoot
           @'
           @echo off
@@ -162,7 +130,6 @@ jobs:
     needs:
       - build-linux
       - build-windows
-
     steps:
       - name: Download packaged artifacts
         uses: actions/download-artifact@v8

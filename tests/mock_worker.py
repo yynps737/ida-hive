@@ -120,7 +120,8 @@ class Worker:
         ]
         if filt:
             funcs = [f for f in funcs if filt in f["name"]]
-        return {"total": len(funcs), "functions": funcs[offset:offset + limit]}
+        page = funcs[offset:offset + limit]
+        return {"total": len(funcs), "matched": len(funcs), "returned": len(page), "functions": page}
 
     def m_lookup_func(self, p):
         ea = p.get("ea") or p.get("target")

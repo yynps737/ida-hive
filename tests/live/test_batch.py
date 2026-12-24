@@ -37,10 +37,12 @@ def default_server():
     system = platform.system()
     if system == "Windows":
         return pick_existing([
-            ROOT / "target" / "x86_64-pc-windows-msvc" / "release" / "ida-hive.exe",
+            ROOT / "build" / "ida-hive.exe",
+            ROOT / "ida-hive.exe",
         ])
     return pick_existing([
-        ROOT / "target" / "release" / "ida-hive",
+        ROOT / "build" / "ida-hive",
+        ROOT / "ida-hive",
     ])
 
 
@@ -48,17 +50,12 @@ def default_worker():
     system = platform.system()
     if system == "Windows":
         return pick_existing([
-            ROOT / "worker" / "build" / "Release" / "ida_mcp_worker.exe",
-            ROOT / "worker" / "build" / "ida_mcp_worker.exe",
-        ])
-    if platform.system() == "Darwin":
-        return pick_existing([
-            ROOT / "worker" / "build-macos" / "ida_mcp_worker",
-            ROOT / "worker" / "build" / "ida_mcp_worker",
+            ROOT / "build" / "ida_mcp_worker.exe",
+            ROOT / "ida_mcp_worker.exe",
         ])
     return pick_existing([
-        ROOT / "worker" / "build-linux" / "ida_mcp_worker",
-        ROOT / "worker" / "build" / "ida_mcp_worker",
+        ROOT / "build" / "ida_mcp_worker",
+        ROOT / "ida_mcp_worker",
     ])
 
 
@@ -94,7 +91,7 @@ def parse_args():
     parser.add_argument("--timeout", type=int, default=120, help="Per-file analysis timeout in seconds")
     parser.add_argument(
         "--ida-path",
-        default=os.environ.get("IDA_HIVE_IDA_PATH"),
+        default=os.environ.get("IDA_HIVE_IDA_PATH") or os.environ.get("IDABIN"),
         help="IDA runtime directory (PATH on Windows, DYLD_LIBRARY_PATH on macOS, LD_LIBRARY_PATH on Linux)",
     )
     return parser.parse_args()
@@ -204,9 +201,8 @@ def main():
                 text = content[0].get("text", "")
                 result = json.loads(text)
                 print(f"    Total:     {result.get('total')}")
-                print(f"    Completed: {result.get('completed')}")
+                print(f"    Succeeded: {result.get('succeeded')}")
                 print(f"    Failed:    {result.get('failed')}")
-                print(f"    Functions: {result.get('total_functions')}")
                 print()
                 for r in result.get("results", []):
                     status = "OK" if r.get("error") is None else f"ERR: {r['error']}"

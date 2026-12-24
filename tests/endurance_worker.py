@@ -148,7 +148,7 @@ def _memory_stability(worker_path, target, ida_path, cycles, failures, tmp):
         ea = eas[i % len(eas)]
         w.call("decompile", {"ea": ea})
         w.call("microcode", {"ea": ea, "limit": 500})
-        w.call("microcode_stats", {"ea": ea, "maturity": "generated"})
+        w.call("microcode", {"ea": ea, "maturity": "generated", "stats_only": True})
         w.call("analyze_function", {"ea": ea})
         w.call("strings", {"limit": 200})
         if (i + 1) % 5 == 0:

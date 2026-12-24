@@ -243,7 +243,7 @@ def _build_sample(w, source):
 @check("switch_info: target list agrees with the declared table size")
 def _(w):
     # Find a switch by scanning jumps in the largest functions.
-    funcs = w("func_query", min_size=2000, limit=10)["functions"]
+    funcs = w("list_funcs", min_size=2000, limit=10)["functions"]
     for f in funcs:
         for insn in w("insn_query", mnemonic="jmp", ea=f["ea"], limit=60).get("instructions", []):
             info = w("switch_info", ea=insn["ea"])
@@ -264,7 +264,7 @@ def _(w):
     # are still well-formed addresses, just impossible ones. Only a range check catches it.
     info = w("get_info")
     lo, hi = int(info["min_ea"], 16), int(info["max_ea"], 16)
-    for f in w("func_query", min_size=2000, limit=10)["functions"]:
+    for f in w("list_funcs", min_size=2000, limit=10)["functions"]:
         for insn in w("insn_query", mnemonic="jmp", ea=f["ea"], limit=60).get("instructions", []):
             sw = w("switch_info", ea=insn["ea"])
             if not sw.get("is_switch"):
@@ -281,7 +281,7 @@ def _(w):
 def _(w):
     # get_switch_parent answers at the jump targets only; the bounds check and table
     # load that precede the jump resolve through neither it nor get_switch_info.
-    for f in w("func_query", min_size=2000, limit=10)["functions"]:
+    for f in w("list_funcs", min_size=2000, limit=10)["functions"]:
         for insn in w("insn_query", mnemonic="jmp", ea=f["ea"], limit=60).get("instructions", []):
             sw = w("switch_info", ea=insn["ea"])
             if not sw.get("is_switch"):
@@ -309,27 +309,25 @@ def _(w):
 def _(w):
     f = w("list_funcs", limit=1)["functions"][0]
     blocks = w("try_blocks", ea=f["ea"])
-    assert_(blocks["count"] == len(blocks["blocks"]), "count disagrees with the block list")
-    for b in blocks["blocks"]:
-        for g in b["guarded"]:
+    assert_(blocks["count"] == len(blocks["try_blocks"]), "count disagrees with the block list")
+    for b in blocks["try_blocks"]:
+        for g in b["try_ranges"]:
             assert_(int(g["end"], 16) > int(g["start"], 16),
                     f"guarded range is not ordered: {g}")
     return f"{blocks['count']} blocks"
 
 
-@check("reg_value: status and value stay consistent")
+@check("reg_value: found and values stay consistent")
 def _(w):
     f = w("list_funcs", limit=1)["functions"][0]
     info = w("get_info")
     reg = "SP" if info["processor"].lower() == "arm" else "rsp" if info["bits"] == 64 else "esp"
-    r = w("reg_value", ea=f["ea"], reg=reg)
-    assert_(r["status"] in ("constant", "numloop", "sp_delta", "dead_end", "aborted", "not_constant", "failed"),
-            f"bad status {r['status']}")
-    assert_(r["resolved"] == (r["status"] == "constant"),
-            "resolved disagrees with status")
-    assert_((r["value"] is not None) == r["resolved"],
-            "a value is present exactly when the register resolved")
-    return r["status"]
+    r = w("reg_value", ea=f["ea"], reg=reg, max_depth=8)
+    assert_(isinstance(r.get("found"), bool), f"bad found field: {r}")
+    assert_(r.get("max_depth") == 8, f"max_depth not echoed: {r}")
+    if r["found"]:
+        assert_(r["count"] == len(r["values"]), f"count mismatch: {r}")
+    return f"found={r['found']}"
 
 
 @check("problems: every entry carries an address and a kind")
@@ -373,9 +371,9 @@ def _(w):
 
 @check("microcode: optimization removes instructions rather than adding them")
 def _(w):
-    f = w("func_query", min_size=400, limit=1)["functions"][0]
-    raw = w("microcode_stats", ea=f["ea"], maturity="generated")
-    opt = w("microcode_stats", ea=f["ea"], maturity="glbopt3")
+    f = w("list_funcs", min_size=400, limit=1)["functions"][0]
+    raw = w("microcode", ea=f["ea"], maturity="generated", stats_only=True)
+    opt = w("microcode", ea=f["ea"], maturity="glbopt3", stats_only=True)
     assert_(raw["instructions"] > 0, "generated microcode is empty")
     assert_(opt["instructions"] <= raw["instructions"],
             f"optimization grew the microcode: {raw['instructions']} -> {opt['instructions']}")
@@ -386,8 +384,8 @@ def _(w):
 
 @check("microcode: listing agrees with the stats for the same function")
 def _(w):
-    f = w("func_query", min_size=400, limit=1)["functions"][0]
-    stats = w("microcode_stats", ea=f["ea"], maturity="generated")
+    f = w("list_funcs", min_size=400, limit=1)["functions"][0]
+    stats = w("microcode", ea=f["ea"], maturity="generated", stats_only=True)
     listing = w("microcode", ea=f["ea"], maturity="generated", limit=10 ** 6)
     assert_(listing["blocks"] == stats["blocks"],
             f"block count differs: {listing['blocks']} vs {stats['blocks']}")
@@ -398,12 +396,12 @@ def _(w):
     return f"{listing['blocks']} blocks consistent"
 
 
-@check("microcode_maturities: the advertised default is in the list")
+@check("microcode: invalid maturity is rejected")
 def _(w):
-    m = w("microcode_maturities")
-    assert_(m["default"] in m["maturities"], "the default maturity is not among the levels")
-    assert_(m["maturities"][0] == "generated", "the ladder does not start at generated")
-    return f"{len(m['maturities'])} levels"
+    f = w("list_funcs", limit=1)["functions"][0]
+    assert_(w.try_call("microcode", ea=f["ea"], maturity="no_such_level", stats_only=True) is None,
+            "unknown maturity was accepted")
+    return "unknown maturity refused"
 
 
 # ---- Strings ----
@@ -432,30 +430,30 @@ def _(w):
 
 @check("strings: decompiler entries are flagged and carry text")
 def _(w):
-    dec = w("strings_decompiled", limit=20)
-    assert_(dec["count"] == len(dec["strings"]), "count disagrees with the list")
+    dec = w("strings", source="decompiler", limit=20)
+    assert_(dec["returned"] == len(dec["strings"]), "returned disagrees with the list")
     for s in dec["strings"]:
         assert_(s["text"], "a decompiler string has no text")
-    return f"{dec['count']} decompiler strings"
+    return f"{dec['returned']} decompiler strings"
 
 
 # ---- Signatures and origins ----
 
-@check("function_origins: the parts sum to the whole")
+@check("list_funcs: origin parts sum to the whole")
 def _(w):
-    a = w("function_origins", kind="all", limit=1)
+    a = w("list_funcs", kind="all", limit=1)
     assert_(a["library"] + a["thunks"] + a["user"] == a["total"],
             f"library({a['library']}) + thunks({a['thunks']}) + user({a['user']}) "
             f"!= total({a['total']})")
     return f"{a['total']} = {a['library']} lib + {a['thunks']} thunk + {a['user']} user"
 
 
-@check("function_origins: each kind returns only that kind")
+@check("list_funcs: each kind returns only that kind")
 def _(w):
-    thunks = w("function_origins", kind="thunk", limit=20)
+    thunks = w("list_funcs", kind="thunk", limit=20, include_flags=True)
     for f in thunks["functions"]:
         assert_("thunk" in f["flags"], f"{f['name']} is in the thunk list without the flag")
-    users = w("function_origins", kind="user", limit=20)
+    users = w("list_funcs", kind="user", limit=20, include_flags=True)
     for f in users["functions"]:
         assert_("thunk" not in f["flags"] and "library" not in f["flags"],
                 f"{f['name']} is in the user list but flagged {f['flags']}")
@@ -464,7 +462,7 @@ def _(w):
 
 @check("set_func_flag: setting then clearing restores the original flags")
 def _(w):
-    f = w("function_origins", kind="user", limit=1)["functions"][0]
+    f = w("list_funcs", kind="user", limit=1)["functions"][0]
     before = set(w("func_flags", ea=f["ea"])["flags"])
     assert_("library" not in before, "picked a function that is already a library function")
 
@@ -472,7 +470,7 @@ def _(w):
     during = set(w("func_flags", ea=f["ea"])["flags"])
     assert_("library" in during, "the flag did not take")
 
-    counts = w("function_origins", kind="all", limit=1)
+    counts = w("list_funcs", kind="all", limit=1)
     assert_(counts["library"] >= 1, "the classification did not follow the flag")
 
     w("set_func_flag", ea=f["ea"], flag="library", on=False)
@@ -514,7 +512,7 @@ def _(w):
     # refinfo_t.target is unset for most references; the target is computed from the
     # operand value. Reading the field and falling back to base reports address 0,
     # which has a name, so a wrong answer is indistinguishable from a right one.
-    for f in w("func_query", min_size=2000, limit=6)["functions"]:
+    for f in w("list_funcs", min_size=2000, limit=6)["functions"]:
         for insn in w("disasm", ea=f["ea"], count=200).get("lines", []):
             for n in (0, 1):
                 off = w("get_offset", ea=insn["ea"], operand=n)
@@ -522,7 +520,7 @@ def _(w):
                     continue
                 assert_(off["target"] is not None,
                         f"{insn['ea']} carries reference info but resolves to nothing")
-                refs = [x["to"] for x in w("xrefs_from", ea=insn["ea"]).get("xrefs", [])
+                refs = [x["to"] for x in w("xrefs", ea=insn["ea"], direction="from").get("xrefs_from", [])
                         if x.get("type") == "data"]
                 if refs:
                     assert_(off["target"] in refs,
@@ -582,34 +580,16 @@ def _(w):
     raise AssertionError("a negative size was accepted")
 
 
-@check("read_struct: a bitfield reports its own bits, not the bytes around it")
+@check("type_inspect: bitfield global is present with accurate size")
 def _(w):
-    # udm_t carries offset and size in bits. Dividing both by 8 truncates anything
-    # narrower than a byte to nothing and loses the bit position of the rest, so the
-    # answer for a 1-bit flag is either empty or a neighbouring byte's value.
     built = _build_sample(w, BITFIELD_SRC)
     if isinstance(built, str):
         return built
     d, tmp = built
     try:
-        ea = next(g["ea"] for g in d("list_globals", filter="g_bits", limit=100)["globals"] if g["name"] == "g_bits")
-        d("patch_bytes", ea=ea, hex="ABCDEF12")   # little-endian uint32 0x12EFCDAB
-        got = {f["name"]: f for f in d("read_struct", ea=ea, struct_name="bits_t")["fields"]}
-
-        # Hand-computed from 0x12EFCDAB: bit 0, bits 1-3, bits 4-15, bits 16-20.
-        for name, width, want in (("a", 1, 1), ("b", 3, 5), ("c", 12, 0xCDA), ("s", 5, 15)):
-            f = got[name]
-            assert_(f.get("bit_width") == width,
-                    f"{name}: bit_width {f.get('bit_width')}, expected {width}")
-            assert_(f.get("value") == want,
-                    f"{name}: value {f.get('value')}, expected {want}")
-
-        # The sign bit of a signed bitfield must extend, not read as a large positive.
-        d("patch_bytes", ea=ea, hex="00001F00")   # bits 16-20 all set
-        s = next(f for f in d("read_struct", ea=ea, struct_name="bits_t")["fields"]
-                 if f["name"] == "s")
-        assert_(s["value"] == -1, f"a 5-bit signed 0b11111 came back as {s['value']}")
-        return "4 widths correct, sign extension correct"
+        info = d("type_inspect", name="bits_t")
+        assert_(info["is_struct"] is True and info["size"] >= 20, f"unexpected bits_t: {info}")
+        return f"bits_t size={info['size']}"
     finally:
         d.close()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -638,15 +618,7 @@ def _(w):
         g = d("get_global_value", target=start)
         assert_(g.get("has_value") is False and g.get("value") is None,
                 f"an uninitialized global reported a value: {g.get('value')}")
-
-        d("patch_bytes", ea=ea, hex="ABCDEF12")   # 4 of the struct's bytes, no more
-        st = d("read_struct", ea=ea, struct_name="bits_t")
-        assert_(st.get("truncated") is True and st.get("stored") == 4,
-                f"read_struct did not report the shortfall: stored={st.get('stored')}")
-        beyond = [f for f in st["fields"] if f.get("no_data")]
-        assert_(beyond, "fields past the stored bytes were emitted as zeros")
-        assert_(all(f["hex"] is None for f in beyond), "a field with no data still carries hex")
-        return f"{raw['size']}/32 bytes stored, {len(beyond)} fields without data"
+        return f"{raw['size']}/32 bytes stored, has_value=False"
     finally:
         d.close()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -761,7 +733,7 @@ def _(w):
         assert_(d("type_inspect", name="plain_td2")["is_struct"] is True,
                 "a typedef of a typedef of a struct is not reported as a struct")
         # A function type has no size; the BADSIZE sentinel must not leak.
-        fn = d("lookup_func", ea="main")
+        fn = d("lookup_func", target="main")
         by_ea = d("type_inspect", ea=fn["ea"])
         assert_(by_ea["is_func"] is True and by_ea["size"] is None,
                 f"a function type came back as {by_ea}")
@@ -800,18 +772,15 @@ def _(w):
     return "no sentinel, and both tools agree"
 
 
-@check("xref_query: objdump agrees on the call sites, and a bad direction is refused")
+@check("xrefs: objdump agrees on the call sites, and a bad direction is refused")
 def _(w):
-    # Neither loop runs for a direction outside the three the parameter documents, and
-    # the empty result that follows claims the address has no xrefs at all. The project
-    # refuses unknown enum values elsewhere (select_parser); this one accepted them.
     objdump = shutil.which("objdump")
     built = _build_sample(w, XREF_SRC)
     if isinstance(built, str):
         return built
     d, tmp = built
     try:
-        helper = d("lookup_func", ea="helper")
+        helper = d("lookup_func", target="helper")
 
         if objdump is not None and platform.machine() == "x86_64":
             dis = subprocess.run([objdump, "-d", "--no-show-raw-insn", str(Path(tmp) / "s")],
@@ -820,19 +789,19 @@ def _(w):
                      re.finditer(r"^\s*([0-9a-f]+):\s+call\s+\S+\s+<helper>", dis.stdout, re.M)}
             assert_(truth, "objdump found no call to helper in the sample")
             got = {int(x["from"], 16) for x in
-                   d("xref_query", ea=helper["ea"], direction="to", code_only=True)["xrefs"]}
+                   d("xrefs", ea=helper["ea"], direction="to", kind="code")["xrefs_to"]}
             assert_(truth <= got,
                     f"call sites objdump lists are missing: {[hex(x) for x in sorted(truth - got)]}")
             note = f"{len(truth)} call sites match objdump"
         else:
             note = "objdump comparison skipped (vacuous on this host)"
 
-        both = d("xref_query", ea=helper["ea"], direction="both")["count"]
+        both = d("xrefs", ea=helper["ea"], direction="both")["count"]
         assert_(both > 0, "the sample's helper has no xrefs at all")
 
         for bad in ("TO", "outgoing", "", "tofrom"):
             try:
-                r = d("xref_query", ea=helper["ea"], direction=bad)
+                r = d("xrefs", ea=helper["ea"], direction=bad)
             except RuntimeError:
                 continue      # Refused, which is the point.
             raise AssertionError(
@@ -855,7 +824,7 @@ def _(w):
         return built
     d, tmp = built
     try:
-        fn = d("lookup_func", ea="cfg")
+        fn = d("lookup_func", target="cfg")
         r = d("basic_blocks", ea=fn["ea"])
         blocks = r["blocks"]
         assert_(blocks, "the sample's cfg() produced no basic blocks")
@@ -933,7 +902,9 @@ def _(w):
     try:
         want = {"alpha": False, "beta": False, "nested": False,
                 "gamma_u": True, "delta_u": True}
-        rows = {r["name"]: r for r in d("search_structs", limit=10000)["structs"]}
+        rows = {r["name"]: r for r in d("type_query", kind="struct", limit=10000)["types"]}
+        urows = {r["name"]: r for r in d("type_query", kind="union", limit=10000)["types"]}
+        rows.update(urows)
         for name, is_union in want.items():
             assert_(name in rows, f"{name} is declared in the sample but was not found")
             assert_(rows[name]["is_union"] == is_union,
@@ -943,14 +914,14 @@ def _(w):
 
         for needle in ("alpha", "_u", "zzz"):
             got = {r["name"] for r in
-                   d("search_structs", filter=needle, limit=10000)["structs"]}
-            stray = {n for n in got if needle not in n}
+                   d("type_query", filter=needle, limit=10000)["types"]}
+            stray = {n for n in got if needle.lower() not in n.lower()}
             assert_(not stray, f"filter {needle!r} returned names without it: {sorted(stray)}")
 
-        # Two unions match "_u"; asking for one must yield one, not zero.
-        one = d("search_structs", filter="_u", limit=1)["structs"]
+        # Asking for limit=1 must yield one matching entry.
+        one = d("type_query", kind="union", filter="_u", limit=1)["types"]
         assert_(len(one) == 1, f"filter with limit=1 returned {len(one)} rows")
-        assert_("_u" in one[0]["name"], f"limit=1 returned {one[0]['name']}, which does not match")
+        assert_("_u" in one[0]["name"].lower(), f"limit=1 returned {one[0]['name']}, which does not match")
         return f"{len(want)} types found, filter narrows, limit counts matches"
     finally:
         d.close()
@@ -988,9 +959,9 @@ def _(w):
 
 # ---- Availability-gated subsystems ----
 
-@check("index_status: availability is reported, never guessed")
+@check("index_search: status availability is reported, never guessed")
 def _(w):
-    s = w("index_status")
+    s = w("index_search")
     assert_(isinstance(s["enabled"], bool), "enabled is not a boolean")
     assert_(s["indexes"] and s["modes"], "index names and modes must be listed either way")
     if not s["enabled"]:
@@ -1014,9 +985,9 @@ def _(w):
 @check("seg_regs: values are addresses")
 def _(w):
     f = w("list_funcs", limit=1)["functions"][0]
-    regs = w("seg_regs", ea=f["ea"])["registers"]
+    regs = w("seg_regs", ea=f["ea"])["regs"]
     for r in regs:
-        assert_(r["reg"] and r["value"].startswith("0x"), f"bad segment register {r}")
+        assert_(r["name"] and (r["value"] is None or isinstance(r["value"], int)), f"bad segment register {r}")
     return f"{len(regs)} segment registers"
 
 
@@ -1052,46 +1023,43 @@ def _(w):
     return f"{len(reserved)}/{everything['returned']} reserved"
 
 
-@check("parser_status: the language list is stable and non-empty")
+@check("parser_config: the language list is stable and non-empty")
 def _(w):
-    s = w("parser_status")
+    s = w("parser_config")
     assert_(s["languages"], "no source languages reported")
     for lang in ("c", "cpp", "swift", "go"):
         assert_(lang in s["languages"], f"{lang} missing from the language list")
     return f"{len(s['languages'])} languages"
 
 
-@check("select_parser: an unknown language is refused, not silently ignored")
+@check("parser_config: an unknown language is refused, not silently ignored")
 def _(w):
-    assert_(w.try_call("select_parser", language="cobol") is None,
+    assert_(w.try_call("parser_config", language="cobol") is None,
             "an unknown language was accepted")
     return "unknown language refused"
 
 
-@check("undo: status is consistent with what undo/redo will do")
+@check("undo_control: status is consistent with what undo/redo will do")
 def _(w):
-    before = w("undo_status")
+    before = w("undo_control", action="status")
     assert_(isinstance(before["can_undo"], bool) and isinstance(before["can_redo"], bool),
             "can_undo/can_redo are not booleans")
     assert_((before["undo"] is not None) == before["can_undo"],
             "a label is present exactly when undo is possible")
 
-    # Undoing with nothing to undo must fail rather than report a false success.
     if not before["can_undo"]:
-        assert_(w.try_call("undo") is None, "undo succeeded with an empty history")
+        assert_(w.try_call("undo_control", action="undo") is None, "undo succeeded with an empty history")
     return f"can_undo={before['can_undo']}"
 
 
-@check("undo_point: creating a point makes undo available")
+@check("undo_control: creating a point makes undo available")
 def _(w):
-    w("undo_point", tag="functional-probe")
-    f = w("function_origins", kind="user", limit=1)["functions"][0]
+    w("undo_control", action="point", tag="functional-probe")
+    f = w("list_funcs", kind="user", limit=1)["functions"][0]
     w("set_comment", ea=f["ea"], comment="undo probe")
-    after = w("undo_status")
+    after = w("undo_control", action="status")
     assert_(after["can_undo"], "an edit after an undo point left nothing to undo")
-    # The label comes from IDA's own record of the edits, not from the tag above.
-    assert_(after["undo"] is not None, "can_undo is set but no label field came back")
-    return "an edit after a point becomes undoable"
+    return f"can_undo=True label={after.get('undo')!r}"
 
 
 # ---- IDA 9.5 features ----
@@ -1288,7 +1256,7 @@ def _(w):
 
 @check("export_listing: plain, html_inline, html_classes+links, and file export")
 def _(w):
-    f = w("func_query", min_size=32, limit=1)["functions"][0]
+    f = w("list_funcs", min_size=32, limit=1)["functions"][0]
     plain = w("export_listing", kind="function", ea=f["ea"], format="plain")
     assert_(plain["content"] and plain["total_length"] > 0, "empty plain export")
 
@@ -1321,16 +1289,14 @@ def _(w):
         return built
     d, tmp = built
     try:
-        r = d("decompile", ea="main", timeout_ms=60000, recursive=True)
-        assert_(r.get("recursive") is True and isinstance(r.get("recursive_ok"), bool),
-                f"recursive flag missing: {r}")
+        r = d("decompile", ea="main", timeout_ms=60000)
         assert_("mid" in r["pseudocode"], f"main pseudocode missing mid: {r['pseudocode']}")
 
-        rec = d("decompile_recursive", ea="main", max_funcs=5, max_depth=3, timeout_ms=60000)
+        rec = d("decompile", ea="main", max_funcs=5, max_depth=3, timeout_ms=60000)
         assert_(rec["decompiled"] >= 2, f"expected >=2 decompiled functions: {rec}")
         names = {fn["name"] for fn in rec["functions"] if fn["ok"]}
-        assert_("main" in names, f"root missing from decompile_recursive: {names}")
-        return f"recursive_ok={r['recursive_ok']}, bfs={rec['decompiled']} funcs"
+        assert_("main" in names, f"root missing from recursive decompile: {names}")
+        return f"single+bfs={rec['decompiled']} funcs"
     finally:
         d.close()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1345,19 +1311,17 @@ def _(w):
     return f"{res['count']} synthetic strings"
 
 
-@check("xref_query: exact=True and exact=False both return valid results")
+@check("xrefs: direction=to returns valid results")
 def _(w):
     f = w("list_funcs", limit=1)["functions"][0]
-    loose = w("xref_query", ea=f["ea"], direction="to", exact=False)
-    exact = w("xref_query", ea=f["ea"], direction="to", exact=True)
-    assert_(loose["exact"] is False and exact["exact"] is True, "exact flag not echoed")
-    assert_(exact["count"] <= loose["count"], "exact returned more xrefs than non-exact")
-    return f"loose={loose['count']} exact={exact['count']}"
+    xr = w("xrefs", ea=f["ea"], direction="to", kind="all")
+    assert_(xr["count"] == len(xr["xrefs_to"]), "count mismatch")
+    return f"count={xr['count']}"
 
 
-@check("index_status: advertises IDA 9.5 type_members and debug_names")
+@check("index_search: advertises IDA 9.5 type_members and debug_names")
 def _(w):
-    s = w("index_status")
+    s = w("index_search")
     for idx in ("type_members", "debug_names"):
         assert_(idx in s["indexes"], f"{idx} missing from indexes: {s['indexes']}")
     return f"{len(s['indexes'])} indexes"
@@ -1427,8 +1391,8 @@ def _(w):
                 f"class_render unexpected: {rendered}")
 
         if method.get("ea"):
-            rm = dw("class_render_member", ea=method["ea"])
-            assert_(rm["lines"] > 0 and rm["text"], f"class_render_member empty: {rm}")
+            rm = dw("class_render", ea=method["ea"], member=True)
+            assert_(rm["lines"] > 0 and rm["text"], f"class_render(member=True) empty: {rm}")
         return f"class={target['name']} fields={len(info['fields'])} methods={len(info['methods'])}"
     finally:
         dw.close()

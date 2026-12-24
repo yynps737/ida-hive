@@ -1,68 +1,100 @@
+//! Collision-free, no-overwrite batch output planning and atomic hard-link publication.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
 use crate::paths::worker_path;
+use crate::sync_util::uuid_v4;
 
 pub struct OutputPlan {
     reported_path: String,
     target: PathBuf,
 }
 
-/// Resolve destinations before starting any workers. Every entry in a collision
-/// group fails, regardless of input order or the requested concurrency.
-pub fn plan_outputs(paths: &[String], output_dir: Option<&str>) -> Vec<Result<OutputPlan>> {
-    let directory = output_dir.map(std::fs::create_dir_all).transpose();
-    if let Err(e) = directory {
-        return paths.iter().map(|_| Err(anyhow!("Cannot create output directory: {e}"))).collect();
+pub fn plan_outputs(paths: &[String], output_dir: Option<&str>) -> Vec<Result<OutputPlan, String>> {
+    if let Some(dir) = output_dir {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return paths
+                .iter()
+                .map(|_| Err(format!("Cannot create output directory: {e}")))
+                .collect();
+        }
     }
 
-    let plans: Vec<Result<OutputPlan>> = paths.iter().map(|path| {
-        let output = match output_dir {
-            Some(dir) => {
-                let filename = Path::new(path).file_name()
-                    .ok_or_else(|| anyhow!("Input has no file name: {path}"))?;
-                Path::new(dir).join(format!("{}.i64", filename.to_string_lossy()))
-            }
-            None => PathBuf::from(format!("{path}.i64")),
-        };
-        let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let parent = std::fs::canonicalize(parent)
-            .with_context(|| format!("Cannot resolve output directory for {}", output.display()))?;
-        let filename = output.file_name().ok_or_else(|| anyhow!("Output has no file name"))?;
-        Ok(OutputPlan { reported_path: output.to_string_lossy().into_owned(), target: parent.join(filename) })
-    }).collect();
+    let plans: Vec<Result<OutputPlan, String>> = paths
+        .iter()
+        .map(|path| {
+            let output = match output_dir {
+                Some(dir) => {
+                    let filename = Path::new(path)
+                        .file_name()
+                        .ok_or_else(|| format!("Input has no file name: {path}"))?;
+                    Path::new(dir).join(format!("{}.i64", filename.to_string_lossy()))
+                }
+                None => PathBuf::from(format!("{path}.i64")),
+            };
+            let parent = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let parent = std::fs::canonicalize(parent).map_err(|e| {
+                format!("Cannot resolve output directory for {}: {e}", output.display())
+            })?;
+            let filename = output
+                .file_name()
+                .ok_or_else(|| "Output has no file name".to_string())?;
+            Ok(OutputPlan {
+                reported_path: output.to_string_lossy().into_owned(),
+                target: parent.join(filename),
+            })
+        })
+        .collect();
 
-    let mut counts = HashMap::new();
+    let mut counts: HashMap<PathBuf, usize> = HashMap::new();
     for plan in plans.iter().flatten() {
-        *counts.entry(plan.target.clone()).or_insert(0_usize) += 1;
+        *counts.entry(plan.target.clone()).or_insert(0) += 1;
     }
-    plans.into_iter().map(|plan| {
-        let plan = plan?;
-        if counts[&plan.target] > 1 {
-            return Err(anyhow!("Output collision: multiple inputs target {}. Use separate output directories.", plan.reported_path));
-        }
-        match std::fs::symlink_metadata(&plan.target) {
-            Ok(_) => return Err(anyhow!("Output already exists: {}. Refusing to overwrite it.", plan.reported_path)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => return Err(e).with_context(|| format!("Cannot inspect output {}", plan.reported_path)),
-        }
-        Ok(plan)
-    }).collect()
+
+    plans
+        .into_iter()
+        .map(|plan| {
+            let plan = plan?;
+            if counts[&plan.target] > 1 {
+                return Err(format!(
+                    "Output collision: multiple inputs target {}. Use separate output directories.",
+                    plan.reported_path
+                ));
+            }
+            match std::fs::symlink_metadata(&plan.target) {
+                Ok(_) => Err(format!(
+                    "Output already exists: {}. Refusing to overwrite it.",
+                    plan.reported_path
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(plan),
+                Err(e) => Err(format!("Cannot inspect output {}: {e}", plan.reported_path)),
+            }
+        })
+        .collect()
 }
 
 impl OutputPlan {
-    pub fn stage(self) -> Result<StagedOutput> {
-        let parent = self.target.parent().ok_or_else(|| anyhow!("Output has no parent directory"))?;
-        let directory = parent.join(format!(".ida-hive-output-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&directory).context("Cannot create database staging directory")?;
-        Ok(StagedOutput { plan: self, file: directory.join("database.i64"), directory })
+    pub fn stage(self) -> Result<StagedOutput, String> {
+        let parent = self
+            .target
+            .parent()
+            .ok_or_else(|| "Output has no parent directory".to_string())?;
+        let directory = parent.join(format!(".ida-hive-output-{}", uuid_v4()));
+        std::fs::create_dir(&directory)
+            .map_err(|e| format!("Cannot create database staging directory: {e}"))?;
+        let file = directory.join("database.i64");
+        Ok(StagedOutput {
+            plan: self,
+            file,
+            directory,
+        })
     }
 }
 
-/// Staging is on the destination filesystem. Hard-link publication is atomic and
-/// fails if *any* entry already occupies the target (including symlinks and case
-/// aliases on insensitive filesystems). This also protects separate server runs.
 pub struct StagedOutput {
     plan: OutputPlan,
     file: PathBuf,
@@ -74,12 +106,18 @@ impl StagedOutput {
         worker_path(&self.file)
     }
 
-    pub fn publish(&self) -> Result<String> {
+    pub fn publish(&self) -> Result<String, String> {
         std::fs::hard_link(&self.file, &self.plan.target).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                anyhow!("Output already exists: {}. Refusing to overwrite it.", self.plan.reported_path)
+                format!(
+                    "Output already exists: {}. Refusing to overwrite it.",
+                    self.plan.reported_path
+                )
             } else {
-                anyhow!("Cannot publish {} without overwriting (filesystem must support hard links): {e}", self.plan.reported_path)
+                format!(
+                    "Cannot publish {} without overwriting (filesystem must support hard links): {e}",
+                    self.plan.reported_path
+                )
             }
         })?;
         Ok(self.plan.reported_path.clone())
@@ -89,5 +127,34 @@ impl StagedOutput {
 impl Drop for StagedOutput {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_collisions_and_refuses_overwrite() {
+        let base = std::env::temp_dir().join(format!("ida-hive-batch-test-{}", uuid_v4()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let f1 = dir_a.join("dup.bin").to_string_lossy().into_owned();
+        let f2 = dir_b.join("dup.bin").to_string_lossy().into_owned();
+        let f3 = dir_a.join("ok.bin").to_string_lossy().into_owned();
+
+        let plans = plan_outputs(&[f1, f2, f3], Some(&out_dir.to_string_lossy()));
+        assert!(plans[0].as_ref().err().is_some_and(|e| e.contains("collision")));
+        assert!(plans[1].as_ref().err().is_some_and(|e| e.contains("collision")));
+        let staged = plans.into_iter().nth(2).unwrap().unwrap().stage().unwrap();
+        std::fs::write(&staged.file, b"IDB").unwrap();
+        let published = staged.publish().unwrap();
+        assert!(Path::new(&published).is_file());
+        let dup_err = staged.publish().unwrap_err();
+        assert!(dup_err.contains("already exists"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

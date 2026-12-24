@@ -35,27 +35,24 @@ def pick_existing(candidates):
 def default_server():
     if platform.system() == "Windows":
         return pick_existing([
-            ROOT / "target" / "x86_64-pc-windows-msvc" / "release" / "ida-hive.exe",
+            ROOT / "build" / "ida-hive.exe",
+            ROOT / "ida-hive.exe",
         ])
     return pick_existing([
-        ROOT / "target" / "release" / "ida-hive",
+        ROOT / "build" / "ida-hive",
+        ROOT / "ida-hive",
     ])
 
 
 def default_worker():
     if platform.system() == "Windows":
         return pick_existing([
-            ROOT / "worker" / "build" / "Release" / "ida_mcp_worker.exe",
-            ROOT / "worker" / "build" / "ida_mcp_worker.exe",
-        ])
-    if platform.system() == "Darwin":
-        return pick_existing([
-            ROOT / "worker" / "build-macos" / "ida_mcp_worker",
-            ROOT / "worker" / "build" / "ida_mcp_worker",
+            ROOT / "build" / "ida_mcp_worker.exe",
+            ROOT / "ida_mcp_worker.exe",
         ])
     return pick_existing([
-        ROOT / "worker" / "build-linux" / "ida_mcp_worker",
-        ROOT / "worker" / "build" / "ida_mcp_worker",
+        ROOT / "build" / "ida_mcp_worker",
+        ROOT / "ida_mcp_worker",
     ])
 
 
@@ -77,7 +74,7 @@ def parse_args():
     parser.add_argument("--worker", default=os.environ.get("IDA_HIVE_WORKER_EXE", str(default_worker())))
     parser.add_argument(
         "--ida-path",
-        default=os.environ.get("IDA_HIVE_IDA_PATH"),
+        default=os.environ.get("IDA_HIVE_IDA_PATH") or os.environ.get("IDABIN"),
         help="IDA runtime directory (PATH on Windows, DYLD_LIBRARY_PATH on macOS, LD_LIBRARY_PATH on Linux)",
     )
     parser.add_argument("--timeout", type=int, default=60, help="Analysis timeout in seconds for raw binaries")
@@ -179,7 +176,7 @@ def main():
         send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 
         opened = parse_tool_text(
-            call_tool(proc, 2, "open_file", {"path": str(binary_path), "session": args.session})
+            call_tool(proc, 2, "open_file", {"path": str(binary_path), "session_id": args.session})
         )
         is_database = binary_path.suffix.lower() in {".i64", ".idb"}
 
@@ -190,14 +187,14 @@ def main():
                     proc,
                     3,
                     "wait_analysis",
-                    {"session": args.session, "max_seconds": args.timeout},
+                    {"session_id": args.session, "max_seconds": args.timeout},
                 )
             )
             if not waited.get("done"):
                 raise RuntimeError(f"Analysis did not finish: {waited}")
 
-        info = parse_tool_text(call_tool(proc, 4, "get_info", {"session": args.session}))
-        funcs = parse_tool_text(call_tool(proc, 5, "list_funcs", {"session": args.session, "limit": 5}))
+        info = parse_tool_text(call_tool(proc, 4, "get_info", {"session_id": args.session}))
+        funcs = parse_tool_text(call_tool(proc, 5, "list_funcs", {"session_id": args.session, "limit": 5}))
         function_list = funcs.get("functions", [])
         if not function_list:
             raise RuntimeError("No functions returned by list_funcs")
@@ -206,17 +203,17 @@ def main():
         first_ea = first_func["ea"]
 
         lookup = parse_tool_text(
-            call_tool(proc, 6, "lookup_func", {"session": args.session, "ea": first_ea})
+            call_tool(proc, 6, "lookup_func", {"session_id": args.session, "target": first_ea})
         )
         disasm = parse_tool_text(
-            call_tool(proc, 7, "disasm", {"session": args.session, "ea": first_ea, "count": 5})
+            call_tool(proc, 7, "disasm", {"session_id": args.session, "ea": first_ea, "count": 5})
         )
-        survey = parse_tool_text(call_tool(proc, 8, "survey_binary", {"session": args.session}))
+        survey = parse_tool_text(call_tool(proc, 8, "survey_binary", {"session_id": args.session}))
         health = parse_tool_text(call_tool(proc, 9, "server_health", {}))
 
         decompile_error = None
         if not args.skip_decompile:
-            decompile_resp = call_tool(proc, 10, "decompile", {"session": args.session, "ea": first_ea})
+            decompile_resp = call_tool(proc, 10, "decompile", {"session_id": args.session, "ea": first_ea})
             try:
                 parse_tool_text(decompile_resp)
             except RuntimeError as exc:
@@ -241,7 +238,7 @@ def main():
             if batch.get("failed") != 0:
                 raise RuntimeError(f"batch_convert failed: {batch}")
 
-        closed = parse_tool_text(call_tool(proc, 12, "close_session", {"session": args.session}))
+        closed = parse_tool_text(call_tool(proc, 12, "close_session", {"session_id": args.session}))
 
         print("SMOKE_OK")
         print(f"Target:      {binary_path}")

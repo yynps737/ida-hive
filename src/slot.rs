@@ -1,30 +1,35 @@
+//! One worker child process managed over JSON-Lines stdio.
+
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit};
-use tokio::time::{timeout, timeout_at, Duration, Instant};
-use tracing::{info, warn};
-
+use crate::json::Value;
 use crate::protocol::{WorkerMessage, WorkerRequest};
+use crate::sync_util::{
+    bounded_channel, oneshot, BoundedReceiver, BoundedSender, CancelToken, OneshotSender,
+    OwnedPermit, RecvError, SendError,
+};
+use crate::sys::ChildJob;
+use crate::{log_info, log_warn};
 
-type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>>;
+type PendingMap = Arc<Mutex<HashMap<u64, OneshotSender<Result<Value, String>>>>>;
 
-/// Synchronous, short map operations let Drop remove a request even when its
-/// future is cancelled. No map guard ever spans an await or external work.
-struct PendingRequest {
+struct PendingGuard {
     id: u64,
     pending: PendingMap,
 }
 
-impl Drop for PendingRequest {
+impl Drop for PendingGuard {
     fn drop(&mut self) {
-        self.pending.lock().expect("pending map poisoned").remove(&self.id);
+        self.pending
+            .lock()
+            .expect("pending map poisoned")
+            .remove(&self.id);
     }
 }
 
@@ -35,77 +40,125 @@ struct QueuedCommand {
     timeout: Duration,
 }
 
-fn response_timeout(duration: Duration) -> anyhow::Error {
-    anyhow!("Worker response timeout ({}s)", duration.as_secs())
+fn response_timeout_msg(duration: Duration) -> String {
+    format!("Worker response timeout ({}s)", duration.as_secs())
 }
 
 fn fail_pending(pending: &PendingMap, reason: &str) {
-    for (_, tx) in pending.lock().expect("pending map poisoned").drain() {
-        let _ = tx.send(Err(anyhow!("{reason}")));
+    let drained: Vec<_> = pending
+        .lock()
+        .expect("pending map poisoned")
+        .drain()
+        .collect();
+    for (_, tx) in drained {
+        let _ = tx.send(Err(reason.to_string()));
     }
 }
 
-async fn write_commands(
-    mut writer: impl AsyncWrite + Unpin,
-    mut commands: mpsc::Receiver<QueuedCommand>,
+fn kill_child(child: &Arc<Mutex<Option<Child>>>) {
+    if let Some(c) = child.lock().expect("child lock poisoned").as_mut() {
+        let _ = c.kill();
+    }
+}
+
+fn write_commands<W: Write>(
+    mut writer: W,
+    rx: BoundedReceiver<QueuedCommand>,
     pending: PendingMap,
     dead: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
 ) {
-    while let Some(command) = commands.recv().await {
+    while let Some(command) = rx.recv() {
         {
             let mut map = pending.lock().expect("pending map poisoned");
             if Instant::now() >= command.deadline {
                 if let Some(tx) = map.remove(&command.id) {
-                    let _ = tx.send(Err(response_timeout(command.timeout)));
+                    let _ = tx.send(Err(response_timeout_msg(command.timeout)));
                 }
                 continue;
             }
-            // Cancellation or an expired caller must not leave a queued edit to
-            // execute later. Already-dispatched IDA work cannot be rolled back.
-            if map.get(&command.id).is_none_or(oneshot::Sender::is_closed) {
+            if map.get(&command.id).is_none_or(OneshotSender::is_closed) {
                 map.remove(&command.id);
                 continue;
             }
         }
-        let write = async {
-            writer.write_all(command.line.as_bytes()).await?;
-            writer.flush().await
-        };
-        let error = match timeout_at(command.deadline, write).await {
-            Ok(Ok(())) => continue,
-            Ok(Err(e)) => format!("Worker stdin write failed: {e}"),
-            Err(_) => format!("Worker stdin write timeout ({}s)", command.timeout.as_secs()),
+
+        let err = match writer.write_all(command.line.as_bytes()).and_then(|()| writer.flush()) {
+            Ok(()) if Instant::now() <= command.deadline => continue,
+            Ok(()) => format!("Worker stdin write timeout ({}s)", command.timeout.as_secs()),
+            Err(e) => {
+                if Instant::now() >= command.deadline {
+                    format!("Worker stdin write timeout ({}s)", command.timeout.as_secs())
+                } else {
+                    format!("Worker stdin write failed: {e}")
+                }
+            }
         };
 
-        // A cancelled/failed write may have sent only part of a JSON line. Kill
-        // this transport instead of appending another command to that fragment.
+        // A failed or timed-out write may have left a partial JSON line in the pipe.
+        // Poison the transport immediately so no later command appends to that fragment.
         dead.store(true, Ordering::SeqCst);
-        fail_pending(&pending, &error);
-        if let Some(c) = child.lock().await.as_mut() {
-            let _ = c.kill().await;
-        }
+        fail_pending(&pending, &err);
+        kill_child(&child);
         break;
     }
 }
 
-/// One C++ idalib child process. A background task drains its stdout and routes
-/// each response to the waiting caller by request id.
+/// Keeps `Slot::stdin_tx` acquirable under a deadline without blocking forever.
+struct StdinHolder {
+    inner: Mutex<Option<BoundedSender<QueuedCommand>>>,
+    cv: Condvar,
+}
+
+impl StdinHolder {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn set(&self, tx: Option<BoundedSender<QueuedCommand>>) {
+        let mut g = self.inner.lock().expect("stdin lock poisoned");
+        *g = tx;
+        self.cv.notify_all();
+    }
+
+    fn clone_deadline(&self, deadline: Instant) -> Result<Option<BoundedSender<QueuedCommand>>, ()> {
+        loop {
+            match self.inner.try_lock() {
+                Ok(g) => return Ok(g.clone()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner().clone()),
+            }
+        }
+    }
+
+    fn take(&self) -> Option<BoundedSender<QueuedCommand>> {
+        let mut g = self.inner.lock().expect("stdin lock poisoned");
+        let prev = g.take();
+        self.cv.notify_all();
+        prev
+    }
+}
+
 pub struct Slot {
     pub id: String,
     pub path: String,
-    /// Private database directory, unique per slot so concurrent opens of the same
-    /// binary never collide on IDA's on-disk database and lock files.
     db_dir: PathBuf,
     child: Arc<Mutex<Option<Child>>>,
+    job: Option<ChildJob>,
     pending: PendingMap,
     next_id: AtomicU64,
-    stdin_tx: Mutex<Option<mpsc::Sender<QueuedCommand>>>,
-    pub ready_data: Mutex<Option<serde_json::Value>>,
+    stdin_tx: StdinHolder,
+    pub ready_data: Mutex<Option<Value>>,
     dead: Arc<AtomicBool>,
-    /// The coordinator's capacity seat. Held for the worker's whole life and
-    /// released on stop or drop, which keeps the pool from overshooting `max_slots`.
-    permit: Mutex<Option<OwnedSemaphorePermit>>,
+    permit: Mutex<Option<OwnedPermit>>,
 }
 
 impl Slot {
@@ -116,30 +169,31 @@ impl Slot {
             path,
             db_dir,
             child: Arc::new(Mutex::new(None)),
-            pending: Arc::new(StdMutex::new(HashMap::new())),
+            job: ChildJob::new_kill_on_close(),
+            pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
-            stdin_tx: Mutex::new(None),
+            stdin_tx: StdinHolder::new(),
             ready_data: Mutex::new(None),
             dead: Arc::new(AtomicBool::new(false)),
             permit: Mutex::new(None),
         }
     }
 
-    /// Takes ownership of the capacity seat reserved for this worker.
-    pub async fn hold_permit(&self, permit: OwnedSemaphorePermit) {
-        *self.permit.lock().await = Some(permit);
+    pub fn hold_permit(&self, permit: OwnedPermit) {
+        *self.permit.lock().expect("permit lock poisoned") = Some(permit);
     }
 
-    /// Spawns the worker and waits up to `ready_timeout` for its ready event.
-    /// Opening a raw binary blocks until IDA's initial analysis finishes.
-    pub async fn start(&self, worker_exe: &str, ready_timeout: Duration) -> Result<()> {
-        info!(slot = %self.id, path = %self.path, "Starting worker");
+    pub fn start(
+        &self,
+        worker_exe: &str,
+        ready_timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        log_info!("Starting worker slot={} path={}", self.id, self.path);
         self.dead.store(false, Ordering::SeqCst);
 
-        // This small local filesystem operation must finish before cancellation
-        // can drop the slot; an abandoned async create could recreate it after Drop.
         std::fs::create_dir_all(&self.db_dir).map_err(|e| {
-            anyhow!("Failed to create db dir {}: {}", self.db_dir.display(), e)
+            format!("Failed to create db dir {}: {}", self.db_dir.display(), e)
         })?;
 
         let mut child = Command::new(worker_exe)
@@ -148,201 +202,296 @@ impl Slot {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map_err(|e| format!("Failed to spawn worker '{worker_exe}': {e}"))?;
 
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("No stdout"))?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("No stdin"))?;
-
-        let (stdin_tx, stdin_rx) = mpsc::channel(64);
-        *self.stdin_tx.lock().await = Some(stdin_tx);
-        *self.child.lock().await = Some(child);
-        tokio::spawn(write_commands(
-            stdin, stdin_rx, Arc::clone(&self.pending), Arc::clone(&self.dead), Arc::clone(&self.child),
-        ));
-
-        let reader = BufReader::new(stdout);
-        let mut lines = reader.lines();
-
-        // Bounds startup while the coordinator holds this session/path's locks.
-        let slot_id = self.id.clone();
-        let ready = async {
-            loop {
-                match lines.next_line().await? {
-                    Some(line) if !line.is_empty() => {
-                        match serde_json::from_str::<WorkerMessage>(&line) {
-                            Ok(WorkerMessage::Event(evt)) if evt.event == "ready" => {
-                                info!(slot = %slot_id, "Worker ready");
-                                *self.ready_data.lock().await = Some(evt.data);
-                                return Ok(());
-                            }
-                            // Carries the real failure reason (license, unreadable input,
-                            // copy failure) instead of a generic "exited before ready".
-                            Ok(WorkerMessage::Event(evt)) if evt.event == "init_error" => {
-                                let msg = evt.data.get("message").and_then(|v| v.as_str())
-                                    .unwrap_or("worker failed to initialize");
-                                let stage = evt.data.get("stage").and_then(|v| v.as_str())
-                                    .unwrap_or("?");
-                                let code = evt.data.get("code").and_then(serde_json::Value::as_i64);
-                                return Err(match code {
-                                    Some(c) => anyhow!("Worker init failed at {stage} (code {c}): {msg}"),
-                                    None => anyhow!("Worker init failed at {stage}: {msg}"),
-                                });
-                            }
-                            Ok(_) => {} // ignore other pre-ready messages
-                            Err(e) => warn!(slot = %slot_id, "Parse error during init: {}", e),
-                        }
-                    }
-                    Some(_) => continue,
-                    None => return Err(anyhow!("Worker exited before sending ready event")),
-                }
-            }
-        };
-        match timeout(ready_timeout, ready).await {
-            Ok(inner) => inner?,
-            Err(_) => return Err(anyhow!(
-                "Worker did not become ready within {}s",
-                ready_timeout.as_secs()
-            )),
+        if let Some(job) = &self.job {
+            job.assign_pid(child.id());
         }
 
-        // Steady-state reader: owns `lines` from here on.
+        let stdout = child.stdout.take().ok_or_else(|| "No stdout".to_string())?;
+        let stdin = child.stdin.take().ok_or_else(|| "No stdin".to_string())?;
+
+        let (stdin_tx, stdin_rx) = bounded_channel::<QueuedCommand>(64);
+        self.stdin_tx.set(Some(stdin_tx));
+        *self.child.lock().expect("child lock poisoned") = Some(child);
+
+        {
+            let pending = Arc::clone(&self.pending);
+            let dead = Arc::clone(&self.dead);
+            let child_arc = Arc::clone(&self.child);
+            std::thread::Builder::new()
+                .name(format!("ih-w-{}", &self.id[..self.id.len().min(8)]))
+                .spawn(move || write_commands(stdin, stdin_rx, pending, dead, child_arc))
+                .map_err(|e| format!("Failed to spawn writer thread: {e}"))?;
+        }
+
+        // Wait for ready/init_error on a helper thread so ready_timeout is strictly bounded
+        // even when a worker hangs without writing a single byte.
+        let (ready_tx, ready_rx) = oneshot::<Result<(Value, BufReader<std::process::ChildStdout>), String>>();
+        let slot_id = self.id.clone();
+        std::thread::Builder::new()
+            .name(format!("ih-r-{}", &self.id[..self.id.len().min(8)]))
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = ready_tx.send(Err("Worker exited before sending ready event".to_string()));
+                            return;
+                        }
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match WorkerMessage::parse_line(trimmed) {
+                                Ok(WorkerMessage::Event(evt)) if evt.event == "ready" => {
+                                    let _ = ready_tx.send(Ok((evt.data, reader)));
+                                    return;
+                                }
+                                Ok(WorkerMessage::Event(evt)) if evt.event == "init_error" => {
+                                    let msg = evt
+                                        .data
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("worker failed to initialize");
+                                    let stage = evt
+                                        .data
+                                        .get("stage")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("?");
+                                    let code = evt.data.get("code").and_then(Value::as_i64);
+                                    let full = match code {
+                                        Some(c) => format!("Worker init failed at {stage} (code {c}): {msg}"),
+                                        None => format!("Worker init failed at {stage}: {msg}"),
+                                    };
+                                    let _ = ready_tx.send(Err(full));
+                                    return;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    log_warn!("Parse error during init slot={slot_id}: {e}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("Worker stdout read failed during init: {e}")));
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn reader thread: {e}"))?;
+
+        let deadline = Instant::now() + ready_timeout;
+        let (ready_data, mut reader) = match ready_rx.recv_deadline_cancel(deadline, cancel) {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                self.dead.store(true, Ordering::SeqCst);
+                if let Some(tx) = self.stdin_tx.take() {
+                    tx.close();
+                }
+                kill_child(&self.child);
+                return Err(e);
+            }
+            Err(RecvError::Timeout) => {
+                self.dead.store(true, Ordering::SeqCst);
+                if let Some(tx) = self.stdin_tx.take() {
+                    tx.close();
+                }
+                kill_child(&self.child);
+                return Err(format!(
+                    "Worker did not become ready within {}s",
+                    ready_timeout.as_secs()
+                ));
+            }
+            Err(RecvError::Cancelled) => {
+                self.dead.store(true, Ordering::SeqCst);
+                if let Some(tx) = self.stdin_tx.take() {
+                    tx.close();
+                }
+                kill_child(&self.child);
+                return Err("Coordinator is shutting down".to_string());
+            }
+            Err(RecvError::Closed) => {
+                self.dead.store(true, Ordering::SeqCst);
+                if let Some(tx) = self.stdin_tx.take() {
+                    tx.close();
+                }
+                kill_child(&self.child);
+                return Err("Worker exited before sending ready event".to_string());
+            }
+        };
+
+        log_info!("Worker ready slot={}", self.id);
+        *self.ready_data.lock().expect("ready_data lock poisoned") = Some(ready_data);
+
         let pending = Arc::clone(&self.pending);
         let dead_flag = Arc::clone(&self.dead);
         let slot_id2 = self.id.clone();
 
-        tokio::spawn(async move {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.is_empty() { continue; }
-
-                match serde_json::from_str::<WorkerMessage>(&line) {
-                    Ok(WorkerMessage::Response(resp)) => {
-                        let mut map = pending.lock().expect("pending map poisoned");
-                        if let Some(tx) = map.remove(&resp.id) {
-                            let result = if let Some(err) = resp.error {
-                                Err(anyhow!("{}", err.message))
-                            } else {
-                                Ok(resp.result.unwrap_or(serde_json::Value::Null))
-                            };
-                            let _ = tx.send(result);
+        std::thread::Builder::new()
+            .name(format!("ih-s-{}", &self.id[..self.id.len().min(8)]))
+            .spawn(move || {
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        match WorkerMessage::parse_line(trimmed) {
+                            Ok(WorkerMessage::Response(resp)) => {
+                                let tx = pending
+                                    .lock()
+                                    .expect("pending map poisoned")
+                                    .remove(&resp.id);
+                                if let Some(tx) = tx {
+                                    let res = if let Some(err) = resp.error {
+                                        Err(err.message)
+                                    } else {
+                                        Ok(resp.result.unwrap_or(Value::Null))
+                                    };
+                                    let _ = tx.send(res);
+                                }
+                            }
+                            Ok(WorkerMessage::Event(evt)) => {
+                                log_info!("Worker event slot={slot_id2} event={}", evt.event);
+                            }
+                            Err(e) => {
+                                log_warn!("Failed to parse worker output slot={slot_id2}: {e}");
+                            }
                         }
                     }
-                    Ok(WorkerMessage::Event(evt)) => {
-                        info!(slot = %slot_id2, event = %evt.event, "Worker event");
-                    }
-                    Err(e) => {
-                        warn!(slot = %slot_id2, "Failed to parse worker output: {}", e);
-                    }
+                    line.clear();
                 }
-            }
 
-            // `dead` is set before draining; send_command relies on that order.
-            warn!(slot = %slot_id2, "Worker stdout closed");
-            dead_flag.store(true, Ordering::SeqCst);
-
-            fail_pending(&pending, "Worker process died");
-        });
+                // Set `dead` before draining pending so send_command never misses the race.
+                log_warn!("Worker stdout closed slot={slot_id2}");
+                dead_flag.store(true, Ordering::SeqCst);
+                fail_pending(&pending, "Worker process died");
+            })
+            .map_err(|e| format!("Failed to spawn steady-state reader thread: {e}"))?;
 
         Ok(())
     }
 
-    /// Sends a command under the default 120s timeout.
-    #[allow(dead_code)]
-    pub async fn send_command(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        self.send_command_with_timeout(method, params, Duration::from_mins(2)).await
-    }
-
-    /// One deadline covers admission, writing and response. Dropping this future
-    /// unregisters it, so the writer can discard commands not yet dispatched.
-    pub async fn send_command_with_timeout(
+    #[cfg(test)]
+    pub fn send_command_with_timeout(
         &self,
         method: &str,
-        params: serde_json::Value,
+        params: Value,
         timeout_dur: Duration,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<Value, String> {
+        self.send_command_with_timeout_cancel(method, params, timeout_dur, None)
+    }
+
+    pub fn send_command_with_timeout_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_dur: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Value, String> {
         let deadline = Instant::now() + timeout_dur;
         if self.dead.load(Ordering::SeqCst) {
-            return Err(anyhow!("Worker is dead"));
+            return Err("Worker is dead".to_string());
+        }
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err("Coordinator is shutting down".to_string());
         }
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot();
+        let _guard = PendingGuard {
+            id,
+            pending: Arc::clone(&self.pending),
+        };
+        self.pending
+            .lock()
+            .expect("pending map poisoned")
+            .insert(id, tx);
 
-        let (tx, rx) = oneshot::channel();
-        let _pending = PendingRequest { id, pending: Arc::clone(&self.pending) };
-        self.pending.lock().expect("pending map poisoned").insert(id, tx);
-
-        // A worker dying between the check above and this insert would leave the
-        // sender unanswered until the full timeout, since the reader has already
-        // drained `pending`. It sets `dead` first, so re-reading it closes the gap.
         if self.dead.load(Ordering::SeqCst) {
-            return Err(anyhow!("Worker is dead"));
+            return Err("Worker is dead".to_string());
         }
 
-        let request = WorkerRequest {
+        let line = WorkerRequest {
             id,
             method: method.to_string(),
             params,
-        };
-        let line = serde_json::to_string(&request)? + "\n";
+        }
+        .to_json_line();
 
-        let command = async {
-            let stdin = {
-                let guard = self.stdin_tx.lock().await;
-                guard.as_ref().cloned().ok_or_else(|| anyhow!("Worker not started"))?
-            };
-            stdin.send(QueuedCommand { id, line, deadline, timeout: timeout_dur }).await
-                .map_err(|_| anyhow!("Worker stdin closed"))?;
-            rx.await.map_err(|_| anyhow!("Response channel dropped (worker died)"))?
+        let stdin = match self.stdin_tx.clone_deadline(deadline) {
+            Ok(Some(tx)) => tx,
+            Ok(None) => return Err("Worker not started".to_string()),
+            Err(()) => return Err(response_timeout_msg(timeout_dur)),
         };
-        match timeout_at(deadline, command).await {
-            Ok(result) => result,
-            Err(_) => Err(response_timeout(timeout_dur)),
+
+        match stdin.send_deadline_opt_cancel(
+            QueuedCommand {
+                id,
+                line,
+                deadline,
+                timeout: timeout_dur,
+            },
+            deadline,
+            cancel,
+        ) {
+            Ok(()) => {}
+            Err(SendError::Closed) => return Err("Worker stdin closed".to_string()),
+            Err(SendError::Timeout) => return Err(response_timeout_msg(timeout_dur)),
+            Err(SendError::Cancelled) => return Err("Coordinator is shutting down".to_string()),
+        }
+
+        match rx.recv_deadline_opt_cancel(deadline, cancel) {
+            Ok(res) => res,
+            Err(RecvError::Timeout) => Err(response_timeout_msg(timeout_dur)),
+            Err(RecvError::Cancelled) => Err("Coordinator is shutting down".to_string()),
+            Err(RecvError::Closed) => Err("Response channel dropped (worker died)".to_string()),
         }
     }
 
-    /// Short-circuits on the `dead` flag before reaping the child via `try_wait`.
-    pub async fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         if self.dead.load(Ordering::SeqCst) {
             return false;
         }
-        let mut child = self.child.lock().await;
+        let mut child = self.child.lock().expect("child lock poisoned");
         match child.as_mut() {
             Some(c) => c.try_wait().ok().flatten().is_none(),
             None => false,
         }
     }
 
-    /// Kills the worker, fails its pending requests, and removes its database dir.
-    pub async fn stop(&self) -> Result<()> {
+    pub fn stop(&self) -> Result<(), String> {
         self.dead.store(true, Ordering::SeqCst);
-        {
-            let mut child = self.child.lock().await;
-            if let Some(ref mut c) = *child {
-                let _ = c.kill().await;
-            }
-            *child = None;
+        if let Some(tx) = self.stdin_tx.take() {
+            tx.close();
         }
-        *self.stdin_tx.lock().await = None;
-
+        {
+            let mut child = self.child.lock().expect("child lock poisoned");
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
         fail_pending(&self.pending, "Worker stopped");
-        // Old routing futures may still own Arcs after the process has stopped.
-        // Return the seat now, before a close releases its path lock to a reopen.
-        self.permit.lock().await.take();
-
-        let _ = tokio::fs::remove_dir_all(&self.db_dir).await;
-
-        info!(slot = %self.id, "Worker stopped");
+        self.permit.lock().expect("permit lock poisoned").take();
+        let _ = std::fs::remove_dir_all(&self.db_dir);
+        log_info!("Worker stopped slot={}", self.id);
         Ok(())
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        // A writer also holds the child Arc. Kill immediately on cancellation or
-        // a failed start rather than waiting for its queue task to be scheduled.
         if let Ok(mut child) = self.child.try_lock() {
             if let Some(c) = child.as_mut() {
-                let _ = c.start_kill();
+                let _ = c.kill();
             }
         }
         let _ = std::fs::remove_dir_all(&self.db_dir);
@@ -350,4 +499,295 @@ impl Drop for Slot {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::sync_util::{uuid_v4, OneshotReceiver, Semaphore};
+
+    fn make_slot() -> Arc<Slot> {
+        Arc::new(Slot::new(uuid_v4(), "fixture.bin".to_string()))
+    }
+
+    fn queued(id: u64, line: &str, duration: Duration) -> QueuedCommand {
+        QueuedCommand {
+            id,
+            line: line.to_string(),
+            deadline: Instant::now() + duration,
+            timeout: duration,
+        }
+    }
+
+    fn register(slot: &Slot, id: u64) -> OneshotReceiver<Result<Value, String>> {
+        let (tx, rx) = oneshot();
+        slot.pending.lock().unwrap().insert(id, tx);
+        rx
+    }
+
+    struct FailingWriter {
+        fail_after: usize,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written.lock().unwrap().len() >= self.fail_after {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ));
+            }
+            let take = (self.fail_after - self.written.lock().unwrap().len()).min(buf.len());
+            self.written.lock().unwrap().extend_from_slice(&buf[..take]);
+            Ok(take)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct SlowWriter {
+        delay: Duration,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for SlowWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let take = buf.len().min(8);
+            self.written.lock().unwrap().extend_from_slice(&buf[..take]);
+            std::thread::sleep(self.delay);
+            Ok(take)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stopping_returns_capacity_while_old_requests_still_hold_slot() {
+        let capacity = Arc::new(Semaphore::new(1));
+        let slot = make_slot();
+        slot.hold_permit(capacity.acquire_owned());
+        let _in_flight = Arc::clone(&slot);
+        assert_eq!(capacity.available_permits(), 0);
+        slot.stop().unwrap();
+        assert_eq!(capacity.available_permits(), 1);
+    }
+
+    #[test]
+    fn full_queue_respects_deadline_and_cleans_pending() {
+        let slot = make_slot();
+        let (tx, _rx) = bounded_channel(1);
+        tx.send_deadline(
+            queued(0, "occupied\n", Duration::from_secs(60)),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        slot.stdin_tx.set(Some(tx));
+        let start = Instant::now();
+        let err = slot
+            .send_command_with_timeout("ping", Value::empty_obj(), Duration::from_millis(120))
+            .unwrap_err();
+        assert!(err.contains("timeout"), "unexpected err: {err}");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(slot.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queue_and_response_share_one_deadline() {
+        let slot = make_slot();
+        let (tx, rx) = bounded_channel(1);
+        tx.send_deadline(
+            queued(0, "occupied\n", Duration::from_secs(60)),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        slot.stdin_tx.set(Some(tx));
+        let slot_bg = Arc::clone(&slot);
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || {
+            slot_bg.send_command_with_timeout(
+                "ping",
+                Value::empty_obj(),
+                Duration::from_millis(200),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = rx.recv();
+        let _ = rx.recv();
+        assert!(handle.join().unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(slot.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sender_lock_wait_is_also_bounded() {
+        let slot = make_slot();
+        let _guard = slot.stdin_tx.inner.lock().unwrap();
+        let start = Instant::now();
+        let res = slot.send_command_with_timeout(
+            "ping",
+            Value::empty_obj(),
+            Duration::from_millis(100),
+        );
+        assert!(res.is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(slot.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancellation_unregisters_queued_request() {
+        let slot = make_slot();
+        let (tx, rx) = bounded_channel(1);
+        let (done_tx, done_rx) = oneshot();
+        slot.stdin_tx.set(Some(tx));
+        let id = 42u64;
+        slot.pending.lock().unwrap().insert(id, done_tx);
+        drop(done_rx);
+        let cmd = queued(id, "edit\n", Duration::from_secs(60));
+        let writer_buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = FailingWriter {
+            fail_after: 1024,
+            written: Arc::clone(&writer_buf),
+        };
+        let (stx, srx) = bounded_channel(1);
+        stx.send_deadline(cmd, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        drop(stx);
+        drop(rx);
+        write_commands(
+            writer,
+            srx,
+            Arc::clone(&slot.pending),
+            Arc::clone(&slot.dead),
+            Arc::clone(&slot.child),
+        );
+        assert!(writer_buf.lock().unwrap().is_empty());
+        assert!(slot.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_enqueue_unregisters_request() {
+        let slot = make_slot();
+        let (tx, rx) = bounded_channel(1);
+        slot.stdin_tx.set(Some(tx));
+        drop(rx);
+        let err = slot
+            .send_command_with_timeout("ping", Value::empty_obj(), Duration::from_secs(1))
+            .unwrap_err();
+        assert!(err.contains("stdin closed"), "unexpected: {err}");
+        assert!(slot.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn writer_discards_expired_and_cancelled_commands() {
+        let slot = make_slot();
+        let expired = register(&slot, 1);
+        let cancelled = register(&slot, 2);
+        drop(cancelled);
+        let _live = register(&slot, 3);
+        let (tx, rx) = bounded_channel(3);
+        let now = Instant::now();
+        tx.send_deadline(queued(1, "expired edit\n", Duration::ZERO), now + Duration::from_secs(1))
+            .unwrap();
+        tx.send_deadline(
+            queued(2, "cancelled edit\n", Duration::from_secs(60)),
+            now + Duration::from_secs(1),
+        )
+        .unwrap();
+        tx.send_deadline(
+            queued(3, "live edit\n", Duration::from_secs(60)),
+            now + Duration::from_secs(1),
+        )
+        .unwrap();
+        drop(tx);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let writer = FailingWriter {
+            fail_after: 1024,
+            written: Arc::clone(&out),
+        };
+        write_commands(
+            writer,
+            rx,
+            Arc::clone(&slot.pending),
+            Arc::clone(&slot.dead),
+            Arc::clone(&slot.child),
+        );
+        assert_eq!(*out.lock().unwrap(), b"live edit\n");
+        let err = expired
+            .recv_deadline(Instant::now() + Duration::from_secs(1))
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("timeout"));
+        assert_eq!(slot.pending.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn partial_write_timeout_poison_closes_transport() {
+        let slot = make_slot();
+        let first = register(&slot, 1);
+        let second = register(&slot, 2);
+        let (tx, rx) = bounded_channel(2);
+        let line = "x".repeat(32) + "\n";
+        let now = Instant::now();
+        tx.send_deadline(queued(1, &line, Duration::from_millis(50)), now + Duration::from_secs(1))
+            .unwrap();
+        tx.send_deadline(
+            queued(2, "must not follow a fragment\n", Duration::from_secs(60)),
+            now + Duration::from_secs(1),
+        )
+        .unwrap();
+        drop(tx);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let writer = SlowWriter {
+            delay: Duration::from_millis(30),
+            written: Arc::clone(&out),
+        };
+        write_commands(
+            writer,
+            rx,
+            Arc::clone(&slot.pending),
+            Arc::clone(&slot.dead),
+            Arc::clone(&slot.child),
+        );
+        assert!(slot.dead.load(Ordering::SeqCst));
+        assert!(slot.pending.lock().unwrap().is_empty());
+        for r in [first, second] {
+            let err = r
+                .recv_deadline(Instant::now() + Duration::from_secs(1))
+                .unwrap()
+                .unwrap_err();
+            assert!(err.contains("stdin write timeout"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn broken_pipe_fails_all_pending_requests() {
+        let slot = make_slot();
+        let response = register(&slot, 1);
+        let (tx, rx) = bounded_channel(1);
+        tx.send_deadline(
+            queued(1, "ping\n", Duration::from_secs(60)),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        drop(tx);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let writer = FailingWriter {
+            fail_after: 0,
+            written: out,
+        };
+        write_commands(
+            writer,
+            rx,
+            Arc::clone(&slot.pending),
+            Arc::clone(&slot.dead),
+            Arc::clone(&slot.child),
+        );
+        let err = response
+            .recv_deadline(Instant::now() + Duration::from_secs(1))
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("stdin write failed"));
+        assert!(slot.dead.load(Ordering::SeqCst));
+        assert!(slot.pending.lock().unwrap().is_empty());
+    }
+}

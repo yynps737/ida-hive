@@ -187,7 +187,7 @@ def test_concurrent_distinct_binaries(server, worker, ida, binaries, failures):
     try:
         def opener(item):
             i, path = item
-            return i, c.call("open_file", timeout=OPEN_TIMEOUT, path=str(path), session=f"r{i}")
+            return i, c.call("open_file", timeout=OPEN_TIMEOUT, path=str(path), session_id=f"r{i}")
 
         with ThreadPoolExecutor(max_workers=len(binaries)) as pool:
             results = dict(pool.map(opener, enumerate(binaries)))
@@ -199,7 +199,7 @@ def test_concurrent_distinct_binaries(server, worker, ida, binaries, failures):
 
         # Each session must still see its own binary.
         def verify(i):
-            info = c.call("get_info", session=f"r{i}")
+            info = c.call("get_info", session_id=f"r{i}")
             return not err(info)
 
         with ThreadPoolExecutor(max_workers=len(binaries)) as pool:
@@ -225,36 +225,36 @@ def test_shared_binary_one_process(server, worker, ida, binary, failures):
         sessions = [f"sh{i}" for i in range(5)]
         with ThreadPoolExecutor(max_workers=len(sessions)) as pool:
             opens = list(pool.map(
-                lambda s: c.call("open_file", timeout=OPEN_TIMEOUT, path=str(binary), session=s),
+                lambda s: c.call("open_file", timeout=OPEN_TIMEOUT, path=str(binary), session_id=s),
                 sessions))
         bad = [o for o in opens if err(o)]
         if not check(not bad, f"shared opens failed: {bad[:2]}", failures):
             return
 
         instances = c.call("list_instances")
-        inst = instances if isinstance(instances, list) else instances.get("instances", [])
+        inst = instances.get("instances", [])
         check(len(inst) == 1, f"sharing should use one slot, got {len(inst)}", failures)
         check(len(worker_pids(c.proc.pid)) == 1,
               f"one shared worker expected, saw {len(worker_pids(c.proc.pid))}", failures)
 
         # A rename in one session must be visible from another: same mutable database.
-        funcs = c.call("list_funcs", session=sessions[0], limit=1)
+        funcs = c.call("list_funcs", session_id=sessions[0], limit=1)
         entries = funcs.get("functions", [])
         if entries:
             ea = entries[0]["ea"]
-            renamed = c.call("rename", session=sessions[0], ea=ea, name="shared_probe_fn")
+            renamed = c.call("rename", session_id=sessions[0], ea=ea, name="shared_probe_fn")
             if not err(renamed):
-                seen = c.call("get_name", session=sessions[-1], ea=ea)
+                seen = c.call("get_name", session_id=sessions[-1], ea=ea)
                 check(seen.get("name") == "shared_probe_fn",
                       f"shared database not visible across sessions: {seen}", failures)
                 print("    rename in one session visible from another")
 
         # Closing all but one must keep the worker alive; the last close ends it.
         for s in sessions[:-1]:
-            c.call("close_session", session=s)
+            c.call("close_session", session_id=s)
         check(len(worker_pids(c.proc.pid)) == 1,
               "worker died while sessions still referenced it", failures)
-        c.call("close_session", session=sessions[-1])
+        c.call("close_session", session_id=sessions[-1])
         time.sleep(0.5)
         check(not worker_pids(c.proc.pid),
               f"worker survived its last session: {worker_pids(c.proc.pid)}", failures)
@@ -271,7 +271,7 @@ def test_conflicting_session_opens(server, worker, ida, binaries, failures):
 
         def opening(path):
             barrier.wait()
-            return c.call("open_file", timeout=OPEN_TIMEOUT, path=str(path), session="same")
+            return c.call("open_file", timeout=OPEN_TIMEOUT, path=str(path), session_id="same")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(opening, binaries[:2]))
@@ -280,10 +280,10 @@ def test_conflicting_session_opens(server, worker, ida, binaries, failures):
         check(len(opened) == 1 and len(rejected) == 1,
               f"conflicting session opens were not atomic: {results}", failures)
         instances = c.call("list_instances")
-        check(isinstance(instances, list) and len(instances) == 1,
+        check(isinstance(instances, dict) and len(instances.get("instances", [])) == 1,
               f"conflicting session opens leaked slots: {instances}", failures)
         check(len(worker_pids(c.proc.pid)) == 1, "conflicting session opens leaked a process", failures)
-        c.call("close_session", session="same")
+        c.call("close_session", session_id="same")
         check(not worker_pids(c.proc.pid), "conflicting session's last close left a process", failures)
         print("    conflicting session opens: one admitted, one rejected, no orphan worker")
     finally:
@@ -297,7 +297,7 @@ def test_slot_cap_with_real_workers(server, worker, ida, binaries, failures):
     try:
         def opener(item):
             i, path = item
-            return c.call("open_file", timeout=OPEN_TIMEOUT, path=str(path), session=f"c{i}")
+            return c.call("open_file", timeout=OPEN_TIMEOUT, path=str(path), session_id=f"c{i}")
 
         with ThreadPoolExecutor(max_workers=len(binaries)) as pool:
             results = list(pool.map(opener, enumerate(binaries)))
@@ -337,8 +337,8 @@ def test_batch_convert_real(server, worker, ida, binaries, failures, tmpdir):
 
         done = [r for r in results if r.get("error") is None]
         check(len(done) == len(binaries), f"batch conversion failed: {results}", failures)
-        check(result.get("completed") == len(done),
-              f"completed={result.get('completed')} but {len(done)} entries lack an error",
+        check(result.get("succeeded") == len(done),
+              f"succeeded={result.get('succeeded')} but {len(done)} entries lack an error",
               failures)
 
         # A converted file must actually exist and be a real database.
@@ -350,24 +350,25 @@ def test_batch_convert_real(server, worker, ida, binaries, failures, tmpdir):
                   f"suspiciously small database: {out}", failures)
             # Reopen the published artifact after staging has been removed. A
             # reported success must be an independently usable IDA database.
-            reopened = c.call("open_file", timeout=OPEN_TIMEOUT, path=out, session="verify")
+            reopened = c.call("open_file", timeout=OPEN_TIMEOUT, path=out, session_id="verify")
             check(not err(reopened), f"published database cannot reopen: {reopened}", failures)
             if not err(reopened):
-                info = c.call("get_info", session="verify")
+                info = c.call("get_info", session_id="verify")
                 check(info.get("func_count") == r.get("functions"),
                       f"published database lost analysis results: {info}, {r}", failures)
-            c.call("close_session", session="verify")
+            c.call("close_session", session_id="verify")
 
         check(not list(Path(tmpdir).glob(".ida-hive-output-*")), "staging directories leaked", failures)
 
+        total_funcs = sum(r.get("functions") or 0 for r in done)
         print(f"    converted {len(done)}/{len(binaries)} in {elapsed:.0f}s, "
-              f"{result.get('total_functions', 0)} functions total")
+              f"{total_funcs} functions total")
 
         # Sessions are internal to the batch and must not survive it.
         check(not worker_pids(c.proc.pid),
               f"batch left workers running: {worker_pids(c.proc.pid)}", failures)
         instances = c.call("list_instances")
-        inst = instances if isinstance(instances, list) else instances.get("instances", [])
+        inst = instances.get("instances", [])
         check(not inst, f"batch left slots allocated: {inst}", failures)
         print("    batch cleaned up its own sessions")
     finally:
@@ -375,34 +376,26 @@ def test_batch_convert_real(server, worker, ida, binaries, failures, tmpdir):
 
 
 def test_batch_concurrency_exceeds_slots(server, worker, ida, binaries, failures, tmpdir):
-    """batch concurrency and max_slots are separate limits; the tighter one wins.
-
-    Asking for more parallelism than the pool allows must degrade to partial
-    conversion with per-file errors, never to a hang or a bogus success count.
-    """
+    """batch_convert clamps concurrency to max_slots so all inputs succeed cleanly."""
     c = Client(server, worker, ida, IDA_MCP_MAX_SLOTS=1)
     try:
         result = c.call("batch_convert", timeout=OPEN_TIMEOUT * 2,
                         paths=[str(b) for b in binaries],
                         output_dir=str(tmpdir), concurrency=4, max_analysis_seconds=120)
         if err(result):
-            check(False, f"batch_convert errored instead of degrading: {result}", failures)
+            check(False, f"batch_convert errored instead of clamping concurrency: {result}", failures)
             return
 
         results = result.get("results", [])
         check(len(results) == len(binaries),
-              f"every input needs an entry even when slots run out: got {len(results)}",
-              failures)
+              f"every input needs an entry: got {len(results)}", failures)
         failed = [r for r in results if r.get("error")]
-        completed = result.get("completed", 0)
-        check(completed + len(failed) == len(binaries),
-              f"completed({completed}) + failed({len(failed)}) != {len(binaries)}", failures)
-        check(completed > 0 and len(failed) > 0,
-              f"contended batch did not exercise admission: {result}", failures)
-        print(f"    max_slots=1 vs concurrency=4: {completed} converted, "
-              f"{len(failed)} reported an error, none lost")
+        succeeded = result.get("succeeded", 0)
+        check(succeeded == len(binaries) and len(failed) == 0,
+              f"expected all {len(binaries)} to succeed via clamped concurrency, got: {result}", failures)
+        print(f"    max_slots=1 vs concurrency=4: clamped cleanly, {succeeded}/{len(binaries)} converted")
         check(not worker_pids(c.proc.pid),
-              f"workers survived a contended batch: {worker_pids(c.proc.pid)}", failures)
+              f"workers survived a clamped batch: {worker_pids(c.proc.pid)}", failures)
     finally:
         c.close()
 

@@ -9,7 +9,7 @@ lifecycle) is exercised without IDA Pro being installed.
 
     python3 tests/test_coordinator.py [-k substring] [-v]
 
-Requires only `cargo build --release` to have run first.
+Requires `ida-hive` built in `build/` (via `make rust` or `scripts/build.ps1`). Zero Cargo.
 """
 
 import argparse
@@ -217,7 +217,9 @@ class McpClient:
         if result is None:
             raise McpError(f"no result for {tool_name}: {resp}")
         if result.get("isError"):
-            raise McpError(f"MCP error for {tool_name}: {json.dumps(resp)}")
+            content = result.get("content") or []
+            text = content[0].get("text", "") if content else json.dumps(resp)
+            return {"error": text}
         content = result.get("content") or []
         if not content:
             return None
@@ -268,6 +270,15 @@ def wait_until(predicate, timeout=5.0, interval=0.05):
             return True
         time.sleep(interval)
     return predicate()
+
+
+def inst_list(c):
+    """Return the instance list from list_instances (v3.0.0 returns an object)."""
+    res = c.call("list_instances")
+    check(isinstance(res, dict) and isinstance(res.get("instances"), list),
+          f"list_instances should return {{count, max_slots, instances}}, got {res}")
+    check(res["count"] == len(res["instances"]), f"list_instances count mismatch: {res}")
+    return res["instances"]
 
 
 def err_of(payload):
@@ -376,34 +387,14 @@ def test_tool_schemas_are_well_formed():
         check(isinstance(schema, dict), f"{t['name']}: missing inputSchema")
         check(schema.get("type") == "object", f"{t['name']}: inputSchema is not an object")
     by_name = {t["name"]: t for t in tools}
-    # Address-taking tools must require `ea`; session must stay optional.
-    for name in ("decompile", "disasm", "xrefs_to", "get_bytes", "rename"):
+    # Address-taking tools must require `ea` and `session_id`.
+    for name in ("decompile", "disasm", "xrefs", "get_bytes", "rename"):
         req = by_name[name]["inputSchema"].get("required", [])
         check("ea" in req, f"{name}: 'ea' is not required (required={req})")
-        check("session" not in req, f"{name}: 'session' should be optional (required={req})")
+        check("session_id" in req, f"{name}: 'session_id' should be required (required={req})")
 
 
-# ---- 2. Pure-Rust tools (no worker involved) ----
-
-@test
-def test_int_convert():
-    """int_convert is computed in Rust and matches the worker's output shape."""
-    with McpClient() as c:
-        r = c.call("int_convert", value="0x1F")
-        check(r == {"hex": "0x1F", "dec": "31", "oct": "037", "bin": "0b11111", "signed": 31}, f"0x1F -> {r}")
-
-        r = c.call("int_convert", value="0755")
-        check(r["dec"] == "493", f"octal 0755 -> {r}")
-
-        r = c.call("int_convert", value="0")
-        check(r["bin"] == "0b0" and r["hex"] == "0x0", f"0 -> {r}")
-
-        r = c.call("int_convert", value="-1")
-        check(r["hex"] == "0xFFFFFFFFFFFFFFFF" and r["signed"] == -1, f"-1 -> {r}")
-
-        r = c.call("int_convert", value="not_a_number")
-        check(err_of(r), f"garbage input should report an error, got {r}")
-
+# ---- 2. Coordinator pool tools (no worker involved) ----
 
 @test
 def test_server_health_and_empty_state():
@@ -411,8 +402,9 @@ def test_server_health_and_empty_state():
     with McpClient() as c:
         health = c.call("server_health")
         check(health["status"] == "ok", f"health: {health}")
+        check(health["version"] == "3.0.0", f"health version: {health}")
         check(health["total_slots"] == 0 and health["alive_slots"] == 0, f"health: {health}")
-        check(c.call("list_instances") == [], "list_instances should be empty")
+        check(inst_list(c) == [], "list_instances should be empty")
 
 
 @test
@@ -442,32 +434,33 @@ def test_open_route_and_close():
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "target.bin")
 
-        opened = c.call("open_file", path=str(binary), session="s1")
+        opened = c.call("open_file", path=str(binary), session_id="s1")
         check(not err_of(opened), f"open_file failed: {opened}")
-        check(opened["session"] == "s1" and opened["slot_id"], f"open_file: {opened}")
+        check(opened["session_id"] == "s1" and opened["slot_id"], f"open_file: {opened}")
         check(opened["info"]["mock"] is True, f"ready data not surfaced: {opened}")
 
-        info = c.call("get_info", session="s1")
+        info = c.call("get_info", session_id="s1")
         check(info["path"] == str(binary), f"routed to the wrong worker: {info}")
 
-        instances = c.call("list_instances")
+        instances = inst_list(c)
         check(len(instances) == 1 and instances[0]["alive"], f"list_instances: {instances}")
         check("analyzing" not in instances[0]["info"],
               "list_instances must strip the stale 'analyzing' flag")
 
-        check(c.call("close_session", session="s1") == {"closed": True}, "close_session failed")
-        check(c.call("list_instances") == [], "slot survived close_session")
+        check(c.call("close_session", session_id="s1") == {"session_id": "s1", "closed": True}, "close_session failed")
+        check(inst_list(c) == [], "slot survived close_session")
 
 
 @test
-def test_default_session_name():
-    """Omitting `session` uses the 'default' session on both open and route."""
+def test_auto_generated_session_id():
+    """Omitting `session_id` generates a unique UUID session id."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "default.bin")
         opened = c.call("open_file", path=str(binary))
-        check(opened["session"] == "default", f"open_file: {opened}")
-        info = c.call("get_info")
-        check(info["path"] == str(binary), f"default routing broken: {info}")
+        sid = opened["session_id"]
+        check(sid and len(sid) >= 16, f"open_file did not assign session_id: {opened}")
+        info = c.call("get_info", session_id=sid)
+        check(info["path"] == str(binary), f"auto session_id routing broken: {info}")
 
 
 @test
@@ -490,12 +483,12 @@ def test_path_dedup_across_spellings():
             pass  # Unprivileged Windows may disallow symlink creation.
         slot_ids = set()
         for i, spelling in enumerate(spellings):
-            opened = c.call("open_file", path=spelling, session=f"s{i}")
+            opened = c.call("open_file", path=spelling, session_id=f"s{i}")
             check(not err_of(opened), f"open_file({spelling}) failed: {opened}")
             slot_ids.add(opened["slot_id"])
 
         check(len(slot_ids) == 1, f"expected one shared worker, got {len(slot_ids)}: {slot_ids}")
-        instances = c.call("list_instances")
+        instances = inst_list(c)
         check(len(instances) == 1, f"expected 1 slot, got {len(instances)}")
         check(instances[0]["path"] == os.path.realpath(binary),
               f"slot path is not canonical: {instances[0]['path']}")
@@ -506,17 +499,17 @@ def test_shared_worker_refcount_on_close():
     """Closing one of several sessions sharing a worker must not kill it."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "shared.bin")
-        a = c.call("open_file", path=str(binary), session="a")
-        b = c.call("open_file", path=str(binary), session="b")
+        a = c.call("open_file", path=str(binary), session_id="a")
+        b = c.call("open_file", path=str(binary), session_id="b")
         check(a["slot_id"] == b["slot_id"], "sessions did not share a worker")
 
-        c.call("close_session", session="a")
-        check(len(c.call("list_instances")) == 1, "worker died while session 'b' still held it")
-        info = c.call("get_info", session="b")
+        c.call("close_session", session_id="a")
+        check(len(inst_list(c)) == 1, "worker died while session 'b' still held it")
+        info = c.call("get_info", session_id="b")
         check(not err_of(info), f"surviving session broke after sibling close: {info}")
 
-        c.call("close_session", session="b")
-        check(c.call("list_instances") == [], "worker outlived its last session")
+        c.call("close_session", session_id="b")
+        check(inst_list(c) == [], "worker outlived its last session")
 
 
 @test
@@ -525,11 +518,11 @@ def test_session_reuse_with_different_binary_is_rejected():
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         first = make_bin(td, "one.bin")
         second = make_bin(td, "two.bin")
-        c.call("open_file", path=str(first), session="s1")
-        clash = c.call("open_file", path=str(second), session="s1")
+        c.call("open_file", path=str(first), session_id="s1")
+        clash = c.call("open_file", path=str(second), session_id="s1")
         msg = err_of(clash)
         check(msg and "different binary" in msg, f"expected a clash error, got {clash}")
-        info = c.call("get_info", session="s1")
+        info = c.call("get_info", session_id="s1")
         check(info["path"] == str(first), "the original binary was silently replaced")
 
 
@@ -537,7 +530,7 @@ def test_session_reuse_with_different_binary_is_rejected():
 def test_route_without_session():
     """Routing to an unopened session returns a helpful error, not a crash."""
     with McpClient() as c:
-        r = c.call("get_info", session="ghost")
+        r = c.call("get_info", session_id="ghost")
         msg = err_of(r)
         check(msg and "No active session" in msg and "open_file" in msg, f"unexpected: {r}")
 
@@ -548,8 +541,8 @@ def test_worker_private_db_dir_lifecycle():
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         one = make_bin(td, "dbdir1.bin")
         two = make_bin(td, "dbdir2.bin")
-        a = c.call("open_file", path=str(one), session="a")
-        b = c.call("open_file", path=str(two), session="b")
+        a = c.call("open_file", path=str(one), session_id="a")
+        b = c.call("open_file", path=str(two), session_id="b")
 
         dir_a = Path(a["info"]["db_dir"])
         dir_b = Path(b["info"]["db_dir"])
@@ -557,10 +550,10 @@ def test_worker_private_db_dir_lifecycle():
         check(dir_a.is_dir() and dir_b.is_dir(), "db dirs missing")
         check((dir_a / "mock.marker").read_text() == str(one), "worker could not write to its db dir")
 
-        c.call("close_session", session="a")
+        c.call("close_session", session_id="a")
         check(wait_until(lambda: not dir_a.exists()), f"db dir leaked after close: {dir_a}")
         check(dir_b.is_dir(), "closing one session removed another's db dir")
-        c.call("close_session", session="b")
+        c.call("close_session", session_id="b")
         check(wait_until(lambda: not dir_b.exists()), f"db dir leaked after close: {dir_b}")
 
 
@@ -571,7 +564,7 @@ def test_workers_exit_when_server_exits():
         binary = make_bin(td, "reap.bin")
         before = set(mock_worker_pids())
         c = McpClient()
-        c.call("open_file", path=str(binary), session="s1")
+        c.call("open_file", path=str(binary), session_id="s1")
         during = set(mock_worker_pids()) - before
         check(len(during) == 1, f"expected exactly one new worker, got {during}")
         c.close()
@@ -596,8 +589,8 @@ def test_sigterm_removes_worker_db_dirs():
         two = make_bin(td, "sigterm2.bin")
         before = set(mock_worker_pids())
         c = McpClient()
-        a = c.call("open_file", path=str(one), session="a")
-        b = c.call("open_file", path=str(two), session="b")
+        a = c.call("open_file", path=str(one), session_id="a")
+        b = c.call("open_file", path=str(two), session_id="b")
         dirs = [Path(a["info"]["db_dir"]), Path(b["info"]["db_dir"])]
         check(all(d.is_dir() for d in dirs), f"db dirs missing before the signal: {dirs}")
         spawned = set(mock_worker_pids()) - before
@@ -630,13 +623,13 @@ def test_same_worker_serializes_but_multiplexes_ids():
     """
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "serial.bin")
-        c.call("open_file", path=str(binary), session="s1")
+        c.call("open_file", path=str(binary), session_id="s1")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            slow = pool.submit(lambda: c.call("decompile", session="s1", ea="SLEEP:2000"))
+            slow = pool.submit(lambda: c.call("decompile", session_id="s1", ea="SLEEP:2000"))
             time.sleep(0.2)
             t0 = time.time()
-            fast = c.call("get_info", session="s1")
+            fast = c.call("get_info", session_id="s1")
             fast_elapsed = time.time() - t0
             slow_result = slow.result(timeout=30)
 
@@ -663,13 +656,13 @@ def test_coordinator_multiplexes_out_of_order_replies():
     """
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "concurrent.bin")   # 'concurrent' → threaded worker
-        c.call("open_file", path=str(binary), session="s1")
+        c.call("open_file", path=str(binary), session_id="s1")
 
         with ThreadPoolExecutor(max_workers=3) as pool:
-            slow = pool.submit(lambda: c.call("decompile", session="s1", ea="SLEEP:2000"))
+            slow = pool.submit(lambda: c.call("decompile", session_id="s1", ea="SLEEP:2000"))
             time.sleep(0.2)
             t0 = time.time()
-            fast = c.call("lookup_func", session="s1", ea="quick")   # finishes first
+            fast = c.call("lookup_func", session_id="s1", target="quick")   # finishes first
             fast_elapsed = time.time() - t0
             slow_result = slow.result(timeout=30)
 
@@ -687,14 +680,14 @@ def test_concurrent_requests_across_workers():
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         one = make_bin(td, "busy.bin")
         two = make_bin(td, "idle.bin")
-        c.call("open_file", path=str(one), session="busy")
-        c.call("open_file", path=str(two), session="idle")
+        c.call("open_file", path=str(one), session_id="busy")
+        c.call("open_file", path=str(two), session_id="idle")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            slow = pool.submit(lambda: c.call("decompile", session="busy", ea="SLEEP:3000"))
+            slow = pool.submit(lambda: c.call("decompile", session_id="busy", ea="SLEEP:3000"))
             time.sleep(0.3)
             t0 = time.time()
-            fast = c.call("get_info", session="idle")
+            fast = c.call("get_info", session_id="idle")
             fast_elapsed = time.time() - t0
             slow.result(timeout=30)
 
@@ -709,14 +702,14 @@ def test_concurrent_open_of_same_path_dedups():
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "race.bin")
         with ThreadPoolExecutor(max_workers=6) as pool:
-            futures = [pool.submit(c.call, "open_file", path=str(binary), session=f"r{i}")
+            futures = [pool.submit(c.call, "open_file", path=str(binary), session_id=f"r{i}")
                        for i in range(6)]
             results = [f.result(timeout=60) for f in futures]
         for r in results:
             check(not err_of(r), f"racing open failed: {r}")
         slot_ids = {r["slot_id"] for r in results}
         check(len(slot_ids) == 1, f"racing opens spawned {len(slot_ids)} workers: {slot_ids}")
-        check(len(c.call("list_instances")) == 1, "duplicate slots registered")
+        check(len(inst_list(c)) == 1, "duplicate slots registered")
 
 
 # ---- 4b. Stress & lifecycle edges ----
@@ -727,19 +720,19 @@ def test_same_session_parallel_open_is_atomic():
     with tempfile.TemporaryDirectory() as td, McpClient(IDA_MCP_MAX_SLOTS=4) as c:
         first, second = [make_bin(td, name) for name in ("gated-first.bin", "gated-second.bin")]
         with ThreadPoolExecutor(max_workers=2) as pool:
-            a = pool.submit(c.call, "open_file", path=str(first), session="same")
+            a = pool.submit(c.call, "open_file", path=str(first), session_id="same")
             check(wait_until(lambda: Path(str(first) + ".starting").exists()), "first worker never started")
-            b = pool.submit(c.call, "open_file", path=str(second), session="same")
+            b = pool.submit(c.call, "open_file", path=str(second), session_id="same")
             time.sleep(0.1)
             for path in (first, second):
                 Path(str(path) + ".release").touch()
             opened, rejected = a.result(timeout=10), b.result(timeout=10)
         check(not err_of(opened), f"first open failed: {opened}")
         check("different binary" in (err_of(rejected) or ""), f"conflicting open succeeded: {rejected}")
-        check(c.call("get_info", session="same")["path"] == str(first), "session was remapped")
-        check(len(c.call("list_instances")) == 1, "conflicting open leaked a worker")
-        c.call("close_session", session="same")
-        check(c.call("list_instances") == [], "worker survived the last close")
+        check(c.call("get_info", session_id="same")["path"] == str(first), "session was remapped")
+        check(len(inst_list(c)) == 1, "conflicting open leaked a worker")
+        c.call("close_session", session_id="same")
+        check(inst_list(c) == [], "worker survived the last close")
 
 
 @test
@@ -748,15 +741,15 @@ def test_close_waits_for_in_flight_open():
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "gated-close.bin")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            opening = pool.submit(c.call, "open_file", path=str(binary), session="same")
+            opening = pool.submit(c.call, "open_file", path=str(binary), session_id="same")
             check(wait_until(lambda: Path(str(binary) + ".starting").exists()), "worker never started")
-            closing = pool.submit(c.call, "close_session", session="same")
+            closing = pool.submit(c.call, "close_session", session_id="same")
             time.sleep(0.1)
             Path(str(binary) + ".release").touch()
             check(not err_of(opening.result(timeout=10)), "open failed")
-            check(closing.result(timeout=10) == {"closed": True}, "close failed")
-        check(c.call("list_instances") == [], "open resurrected a closed session")
-        check(err_of(c.call("get_info", session="same")), "closed session still routes")
+            check(closing.result(timeout=10) == {"session_id": "same", "closed": True}, "close failed")
+        check(inst_list(c) == [], "open resurrected a closed session")
+        check(err_of(c.call("get_info", session_id="same")), "closed session still routes")
 
 
 @test
@@ -768,7 +761,7 @@ def test_shutdown_cancels_in_flight_open():
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "gated-shutdown.bin")
         c._send({"jsonrpc": "2.0", "id": 10000, "method": "tools/call",
-                 "params": {"name": "open_file", "arguments": {"path": str(binary), "session": "opening"}}})
+                 "params": {"name": "open_file", "arguments": {"path": str(binary), "session_id": "opening"}}})
         marker = Path(str(binary) + ".starting")
         check(wait_until(marker.exists), "worker never started")
         private_dir = Path(marker.read_text())
@@ -787,18 +780,18 @@ def test_mixed_high_concurrency_workload():
     with tempfile.TemporaryDirectory() as td, McpClient(IDA_MCP_MAX_SLOTS=8) as c:
         files = [make_bin(td, f"load{i}.bin") for i in range(6)]
         for i, f in enumerate(files):
-            c.call("open_file", path=str(f), session=f"s{i}")
+            c.call("open_file", path=str(f), session_id=f"s{i}")
 
         def one(i):
             sess = f"s{i % len(files)}"
-            info = c.call("get_info", session=sess)
+            info = c.call("get_info", session_id=sess)
             # Each reply must belong to the session that asked.
             return info["path"] == str(files[i % len(files)])
 
         with ThreadPoolExecutor(max_workers=12) as pool:
             oks = list(pool.map(one, range(60)))
         check(all(oks), f"reply routing broke under load: {oks.count(False)}/60 wrong")
-        check(len(c.call("list_instances")) == 6, "slot count drifted under load")
+        check(len(inst_list(c)) == 6, "slot count drifted under load")
 
 
 @test
@@ -809,7 +802,7 @@ def test_slot_exhaustion_under_parallel_open():
         files = [make_bin(td, f"exh{i}.bin") for i in range(slots * 3)]
 
         def opener(i):
-            return c.call("open_file", path=str(files[i]), session=f"e{i}", _timeout=30)
+            return c.call("open_file", path=str(files[i]), session_id=f"e{i}", _timeout=30)
 
         with ThreadPoolExecutor(max_workers=len(files)) as pool:
             results = list(pool.map(opener, range(len(files))))
@@ -820,7 +813,7 @@ def test_slot_exhaustion_under_parallel_open():
         check(len(ok) <= slots, f"opened {len(ok)} workers with max_slots={slots}")
         check(len(rejected) == len(files) - len(ok),
               "every non-opened request must carry an error")
-        check(len(c.call("list_instances")) == len(ok),
+        check(len(inst_list(c)) == len(ok),
               "instance list disagrees with the opens that succeeded")
 
 
@@ -831,14 +824,14 @@ def test_parallel_close_of_shared_worker():
         binary = make_bin(td, "sharedclose.bin")
         sessions = [f"sc{i}" for i in range(8)]
         for s in sessions:
-            c.call("open_file", path=str(binary), session=s)
-        check(len(c.call("list_instances")) == 1, "sharing should dedup to one worker")
+            c.call("open_file", path=str(binary), session_id=s)
+        check(len(inst_list(c)) == 1, "sharing should dedup to one worker")
 
         with ThreadPoolExecutor(max_workers=len(sessions)) as pool:
-            closes = list(pool.map(lambda s: c.call("close_session", session=s), sessions))
+            closes = list(pool.map(lambda s: c.call("close_session", session_id=s), sessions))
 
         check(all(not err_of(r) for r in closes), f"a concurrent close failed: {closes}")
-        check(c.call("list_instances") == [], "shared worker outlived its last session")
+        check(inst_list(c) == [], "shared worker outlived its last session")
 
 
 @test
@@ -847,7 +840,7 @@ def test_last_close_racing_new_attachment_keeps_session_alive():
     with tempfile.TemporaryDirectory() as td, McpClient(IDA_MCP_MAX_SLOTS=1) as c:
         binary = make_bin(td, "reattach.bin")
         current = "attach0"
-        c.call("open_file", path=str(binary), session=current)
+        c.call("open_file", path=str(binary), session_id=current)
         with ThreadPoolExecutor(max_workers=2) as pool:
             for i in range(1, 31):
                 barrier = threading.Barrier(2)
@@ -855,21 +848,21 @@ def test_last_close_racing_new_attachment_keeps_session_alive():
 
                 def close():
                     barrier.wait()
-                    return c.call("close_session", session=current)
+                    return c.call("close_session", session_id=current)
 
                 def attach():
                     barrier.wait()
-                    return c.call("open_file", path=str(binary), session=following)
+                    return c.call("open_file", path=str(binary), session_id=following)
 
                 closing, opening = pool.submit(close), pool.submit(attach)
                 check(not err_of(closing.result(timeout=10)), "close failed")
                 check(not err_of(opening.result(timeout=10)), "new attachment failed")
-                info = c.call("get_info", session=following)
+                info = c.call("get_info", session_id=following)
                 check(not err_of(info) and info.get("path") == str(binary), f"new session was stopped: {info}")
-                check(len(c.call("list_instances")) == 1, "reattachment leaked a slot")
+                check(len(inst_list(c)) == 1, "reattachment leaked a slot")
                 current = following
-        c.call("close_session", session=current)
-        check(c.call("list_instances") == [], "last reattached session leaked a worker")
+        c.call("close_session", session_id=current)
+        check(inst_list(c) == [], "last reattached session leaked a worker")
 
 
 @test
@@ -882,17 +875,17 @@ def test_open_close_storm_stays_consistent():
         def churn(i):
             sess = f"st{i}"
             path = files[i % len(files)]
-            c.call("open_file", path=str(path), session=sess, _timeout=30)
-            c.call("close_session", session=sess, _timeout=30)
+            c.call("open_file", path=str(path), session_id=sess, _timeout=30)
+            c.call("close_session", session_id=sess, _timeout=30)
 
         with ThreadPoolExecutor(max_workers=10) as pool:
             list(pool.map(churn, range(rounds)))
 
-        check(c.call("list_instances") == [],
+        check(inst_list(c) == [],
               "slots survived an open/close storm")
         # And the coordinator still works afterwards.
-        c.call("open_file", path=str(files[0]), session="after")
-        check(len(c.call("list_instances")) == 1, "coordinator wedged after the storm")
+        c.call("open_file", path=str(files[0]), session_id="after")
+        check(len(inst_list(c)) == 1, "coordinator wedged after the storm")
 
 
 @test
@@ -901,15 +894,15 @@ def test_slow_call_does_not_block_other_sessions():
     with tempfile.TemporaryDirectory() as td, McpClient(IDA_MCP_MAX_SLOTS="4") as c:
         slow_bin = make_bin(td, "slowsess.bin")
         fast_bin = make_bin(td, "fastsess.bin")
-        c.call("open_file", path=str(slow_bin), session="slow")
-        c.call("open_file", path=str(fast_bin), session="fast")
+        c.call("open_file", path=str(slow_bin), session_id="slow")
+        c.call("open_file", path=str(fast_bin), session_id="fast")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             blocked = pool.submit(
-                lambda: c.call("decompile", session="slow", ea="SLEEP:3000", _timeout=30))
+                lambda: c.call("decompile", session_id="slow", ea="SLEEP:3000", _timeout=30))
             time.sleep(0.3)
             started = time.time()
-            c.call("get_info", session="fast", _timeout=30)
+            c.call("get_info", session_id="fast", _timeout=30)
             elapsed = time.time() - started
             blocked.result(timeout=30)
 
@@ -923,20 +916,20 @@ def test_close_during_in_flight_request():
     """Closing a session mid-request fails that call cleanly, no coordinator hang."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "closeflight.bin")
-        c.call("open_file", path=str(binary), session="s1")
+        c.call("open_file", path=str(binary), session_id="s1")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            slow = pool.submit(lambda: c.call("decompile", session="s1", ea="SLEEP:2000", _timeout=30))
+            slow = pool.submit(lambda: c.call("decompile", session_id="s1", ea="SLEEP:2000", _timeout=30))
             time.sleep(0.3)
-            closed = c.call("close_session", session="s1")
+            closed = c.call("close_session", session_id="s1")
             slow_result = slow.result(timeout=30)
 
-        check(closed == {"closed": True}, f"close_session failed: {closed}")
+        check(closed == {"session_id": "s1", "closed": True}, f"close_session failed: {closed}")
         check(err_of(slow_result), f"in-flight call should fail when its worker is stopped: {slow_result}")
         # Coordinator is still healthy afterwards.
-        check(c.call("list_instances") == [], "slot survived close")
+        check(inst_list(c) == [], "slot survived close")
         again = make_bin(td, "closeflight2.bin")
-        check(not err_of(c.call("open_file", path=str(again), session="s2")),
+        check(not err_of(c.call("open_file", path=str(again), session_id="s2")),
               "coordinator wedged after a close-during-flight")
 
 
@@ -947,11 +940,11 @@ def test_open_close_churn_does_not_leak():
         binary = make_bin(td, "churn.bin")
         seen_dirs = []
         for i in range(12):
-            opened = c.call("open_file", path=str(binary), session="s1")
+            opened = c.call("open_file", path=str(binary), session_id="s1")
             check(not err_of(opened), f"churn open {i} failed: {opened}")
             seen_dirs.append(Path(opened["info"]["db_dir"]))
-            c.call("close_session", session="s1")
-        check(c.call("list_instances") == [], "slots leaked across churn")
+            c.call("close_session", session_id="s1")
+        check(inst_list(c) == [], "slots leaked across churn")
         check(wait_until(lambda: all(not d.exists() for d in seen_dirs), timeout=10),
               "temp dirs leaked across churn")
 
@@ -961,12 +954,12 @@ def test_malformed_worker_output_is_tolerated():
     """A non-JSON stdout line from the worker is skipped; the real reply arrives."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "garbage.bin")
-        c.call("open_file", path=str(binary), session="s1")
-        r = c.call("decompile", session="s1", ea="GARBAGE")
+        c.call("open_file", path=str(binary), session_id="s1")
+        r = c.call("decompile", session_id="s1", ea="GARBAGE")
         check(not err_of(r) and r.get("pseudocode"),
               f"coordinator choked on a junk line instead of skipping it: {r}")
         # Still healthy for subsequent calls.
-        check(not err_of(c.call("get_info", session="s1")), "worker unusable after junk line")
+        check(not err_of(c.call("get_info", session_id="s1")), "worker unusable after junk line")
 
 
 @test
@@ -974,12 +967,12 @@ def test_paths_with_spaces_and_unicode():
     """Odd characters in a path survive canonicalization, dedup and routing."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         weird = make_bin(td, "we ird — 名字.bin")
-        opened = c.call("open_file", path=str(weird), session="s1")
+        opened = c.call("open_file", path=str(weird), session_id="s1")
         check(not err_of(opened), f"open failed for odd path: {opened}")
-        info = c.call("get_info", session="s1")
+        info = c.call("get_info", session_id="s1")
         check(info["path"] == os.path.realpath(weird), f"odd path mis-routed: {info}")
         # Dedup still works for the same odd path via a different spelling.
-        again = c.call("open_file", path=str(Path(td) / "." / "we ird — 名字.bin"), session="s2")
+        again = c.call("open_file", path=str(Path(td) / "." / "we ird — 名字.bin"), session_id="s2")
         check(again["slot_id"] == opened["slot_id"], "odd-path dedup failed")
 
 
@@ -990,11 +983,11 @@ def test_worker_init_error_is_surfaced():
     """A worker that reports init_error propagates its stage and message."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         bad = make_bin(td, "initfail.bin")
-        r = c.call("open_file", path=str(bad), session="s1")
+        r = c.call("open_file", path=str(bad), session_id="s1")
         msg = err_of(r)
         check(msg, f"expected an error, got {r}")
         check("open_database" in msg and "mock refuses" in msg, f"error lost detail: {msg}")
-        check(c.call("list_instances") == [], "a failed open left a slot behind")
+        check(inst_list(c) == [], "a failed open left a slot behind")
 
 
 @test
@@ -1004,12 +997,12 @@ def test_worker_ready_timeout():
         binary = make_bin(td, "hangready.bin")
         before = set(mock_worker_pids())
         t0 = time.time()
-        r = c.call("open_file", path=str(binary), session="s1", _timeout=30)
+        r = c.call("open_file", path=str(binary), session_id="s1", _timeout=30)
         elapsed = time.time() - t0
         msg = err_of(r)
         check(msg and "did not become ready within 2s" in msg, f"unexpected: {r}")
         check(1.5 < elapsed < 8, f"timeout fired after {elapsed:.1f}s, expected ~2s")
-        check(c.call("list_instances") == [], "hung open left a slot behind")
+        check(inst_list(c) == [], "hung open left a slot behind")
         leaked = set(mock_worker_pids()) - before
         check(wait_until(lambda: not (set(mock_worker_pids()) & leaked), timeout=10),
               f"hung worker was not killed: {leaked}")
@@ -1020,10 +1013,10 @@ def test_worker_error_response_is_surfaced():
     """A worker-level {"error": ...} reply reaches the caller intact."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "errors.bin")
-        c.call("open_file", path=str(binary), session="s1")
-        r = c.call("decompile", session="s1", ea="ERROR:no such function")
+        c.call("open_file", path=str(binary), session_id="s1")
+        r = c.call("decompile", session_id="s1", ea="ERROR:no such function")
         check(err_of(r) == "no such function", f"worker error not propagated: {r}")
-        check(not err_of(c.call("get_info", session="s1")), "session broke after a worker error")
+        check(not err_of(c.call("get_info", session_id="s1")), "session broke after a worker error")
 
 
 @test
@@ -1031,22 +1024,22 @@ def test_worker_crash_recovery():
     """A dying worker fails its in-flight call, is reported dead, then reaped."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "crash.bin")
-        opened = c.call("open_file", path=str(binary), session="s1")
+        opened = c.call("open_file", path=str(binary), session_id="s1")
         db_dir = Path(opened["info"]["db_dir"])
 
-        crashed = c.call("decompile", session="s1", ea="CRASH", _timeout=30)
+        crashed = c.call("decompile", session_id="s1", ea="CRASH", _timeout=30)
         check(err_of(crashed), f"crash should fail the in-flight call, got {crashed}")
 
-        check(wait_until(lambda: err_of(c.call("get_info", session="s1")) is not None, timeout=10),
+        check(wait_until(lambda: err_of(c.call("get_info", session_id="s1")) is not None, timeout=10),
               "calls kept succeeding after the worker died")
-        msg = err_of(c.call("get_info", session="s1"))
+        msg = err_of(c.call("get_info", session_id="s1"))
         check("died" in msg or "dead" in msg, f"unhelpful post-crash error: {msg}")
 
         # Reopening prunes the corpse and starts a fresh worker.
-        reopened = c.call("open_file", path=str(binary), session="s2")
+        reopened = c.call("open_file", path=str(binary), session_id="s2")
         check(not err_of(reopened), f"could not reopen after a crash: {reopened}")
         check(reopened["slot_id"] != opened["slot_id"], "reused the dead slot")
-        instances = c.call("list_instances")
+        instances = inst_list(c)
         check(len(instances) == 1 and instances[0]["alive"],
               f"dead slot was not pruned: {instances}")
         check(wait_until(lambda: not db_dir.exists()), f"dead worker's db dir leaked: {db_dir}")
@@ -1057,7 +1050,7 @@ def test_external_sigkill_is_recovered():
     """A worker killed from outside is detected, reaped, and its seat returned."""
     with tempfile.TemporaryDirectory() as td, McpClient(IDA_MCP_MAX_SLOTS="2") as c:
         binary = make_bin(td, "extkill.bin")
-        opened = c.call("open_file", path=str(binary), session="s1")
+        opened = c.call("open_file", path=str(binary), session_id="s1")
         db_dir = Path(opened["info"]["db_dir"])
 
         pids = mock_worker_pids()
@@ -1065,15 +1058,15 @@ def test_external_sigkill_is_recovered():
         os.kill(pids[0], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
 
         # The coordinator learns of the death through the closed stdout, not a poll.
-        check(wait_until(lambda: err_of(c.call("get_info", session="s1")) is not None, timeout=10),
+        check(wait_until(lambda: err_of(c.call("get_info", session_id="s1")) is not None, timeout=10),
               "calls kept succeeding after an external SIGKILL")
 
         # The seat must come back, or the pool leaks capacity on every crash.
         second = make_bin(td, "extkill2.bin")
         third = make_bin(td, "extkill3.bin")
-        check(not err_of(c.call("open_file", path=str(second), session="s2")),
+        check(not err_of(c.call("open_file", path=str(second), session_id="s2")),
               "could not open after an external kill")
-        check(not err_of(c.call("open_file", path=str(third), session="s3")),
+        check(not err_of(c.call("open_file", path=str(third), session_id="s3")),
               "capacity was not released by the killed worker — the seat leaked")
         check(not db_dir.exists() or not any(db_dir.iterdir()),
               f"killed worker's database dir was not cleaned: {db_dir}")
@@ -1085,13 +1078,13 @@ def test_repeated_external_kills_do_not_exhaust_capacity():
     with tempfile.TemporaryDirectory() as td, McpClient(IDA_MCP_MAX_SLOTS="2") as c:
         for i in range(6):
             binary = make_bin(td, f"attrition{i}.bin")
-            opened = c.call("open_file", path=str(binary), session=f"a{i}")
+            opened = c.call("open_file", path=str(binary), session_id=f"a{i}")
             check(not err_of(opened),
                   f"open {i} failed — capacity leaked after {i} crashes: {opened}")
             pids = mock_worker_pids()
             check(pids, f"round {i}: no worker to kill")
             os.kill(pids[-1], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
-            wait_until(lambda: err_of(c.call("get_info", session=f"a{i}")) is not None, timeout=10)
+            wait_until(lambda: err_of(c.call("get_info", session_id=f"a{i}")) is not None, timeout=10)
 
 
 @test
@@ -1100,15 +1093,15 @@ def test_max_slots_limit():
     with tempfile.TemporaryDirectory() as td, McpClient(IDA_MCP_MAX_SLOTS=2) as c:
         files = [make_bin(td, f"slot{i}.bin") for i in range(3)]
         for i in range(2):
-            r = c.call("open_file", path=str(files[i]), session=f"s{i}")
+            r = c.call("open_file", path=str(files[i]), session_id=f"s{i}")
             check(not err_of(r), f"open {i} failed: {r}")
-        r = c.call("open_file", path=str(files[2]), session="s2")
+        r = c.call("open_file", path=str(files[2]), session_id="s2")
         msg = err_of(r)
         check(msg and "Max slots (2)" in msg, f"expected a capacity error, got {r}")
 
         # Freeing a slot makes room again.
-        c.call("close_session", session="s0")
-        r = c.call("open_file", path=str(files[2]), session="s2")
+        c.call("close_session", session_id="s0")
+        r = c.call("open_file", path=str(files[2]), session_id="s2")
         check(not err_of(r), f"still refused after freeing a slot: {r}")
 
 
@@ -1117,9 +1110,9 @@ def test_route_timeout_for_wait_analysis():
     """route() bounds wait_analysis at max_seconds + 10s instead of hanging."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "slowwait.bin")
-        c.call("open_file", path=str(binary), session="s1")
+        c.call("open_file", path=str(binary), session_id="s1")
         t0 = time.time()
-        r = c.call("wait_analysis", session="s1", max_seconds=1, _timeout=40)
+        r = c.call("wait_analysis", session_id="s1", max_seconds=1, _timeout=40)
         elapsed = time.time() - t0
         msg = err_of(r)
         check(msg and "timeout" in msg.lower(), f"expected a timeout error, got {r}")
@@ -1132,26 +1125,26 @@ def test_queue_backpressure_is_inside_request_timeout():
     """A full stdin queue cannot extend a request's ten-second deadline."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "slowwait-backpressure.bin")
-        c.call("open_file", path=str(binary), session="queue")
+        c.call("open_file", path=str(binary), session_id="queue")
 
         def send(mid, tool, arguments):
             c._send({"jsonrpc": "2.0", "id": mid, "method": "tools/call",
                      "params": {"name": tool, "arguments": arguments}})
 
-        send(10000, "wait_analysis", {"session": "queue", "max_seconds": 0})
+        send(10000, "wait_analysis", {"session_id": "queue", "max_seconds": 0})
         check(wait_until(lambda: Path(str(binary) + ".waiting").exists()), "worker never blocked")
         # Fill both the OS pipe and the bounded 64-command writer queue.
         for i in range(80):
-            send(10100 + i, "set_comment", {"session": "queue", "ea": "0x401000", "comment": "x" * 131072})
+            send(10100 + i, "set_comment", {"session_id": "queue", "ea": "0x401000", "comment": "x" * 131072})
         time.sleep(0.2)
         started = time.monotonic()
         try:
-            response = c.call("wait_analysis", session="queue", max_seconds=0, _timeout=12)
+            response = c.call("wait_analysis", session_id="queue", max_seconds=0, _timeout=12)
             elapsed = time.monotonic() - started
             check("timeout" in (err_of(response) or "").lower(), f"missing bounded timeout: {response}")
             check(elapsed < 11.5, f"queue admission extended the deadline to {elapsed:.2f}s")
         finally:
-            c.call("close_session", session="queue", _timeout=10)
+            c.call("close_session", session_id="queue", _timeout=10)
 
 
 # ---- 6. batch_convert ----
@@ -1166,10 +1159,10 @@ def test_batch_output_collisions_are_rejected():
         files = [make_bin(root / name, "same.bin") for name in ("a", "b")]
         out = root / "out"
         result = c.call("batch_convert", paths=[str(p) for p in files], output_dir=str(out), concurrency=2)
-        check(result["completed"] == 0 and result["failed"] == 2, f"collisions were accepted: {result}")
+        check(result["succeeded"] == 0 and result["failed"] == 2, f"collisions were accepted: {result}")
         check(all("collision" in r["error"].lower() for r in result["results"]), f"unclear errors: {result}")
         check(list(out.iterdir()) == [], "collision preflight wrote files")
-        check(c.call("list_instances") == [], "collision preflight created workers")
+        check(inst_list(c) == [], "collision preflight created workers")
 
 
 @test
@@ -1181,7 +1174,7 @@ def test_batch_duplicate_paths_keep_results_and_unique_outputs():
         paths = [str(first), alias, str(good)]
         result = c.call("batch_convert", paths=paths, concurrency=3)
         check([r["source"] for r in result["results"]] == paths, "input results were lost or reordered")
-        check(result["completed"] == 1 and result["failed"] == 2, f"duplicate destinations accepted: {result}")
+        check(result["succeeded"] == 1 and result["failed"] == 2, f"duplicate destinations accepted: {result}")
         check(not Path(str(first) + ".i64").exists(), "colliding output was written")
         check(Path(str(good) + ".i64").is_file(), "unrelated output missing")
 
@@ -1220,7 +1213,7 @@ def test_batch_preserves_output_created_after_preflight():
         check(result["failed"] == 1, f"racing output was replaced: {result}")
         check(target.read_bytes() == b"created during analysis", "late-created output was overwritten")
         check(list(out.iterdir()) == [target], "staging output leaked")
-        check(c.call("list_instances") == [], "failed publication leaked a worker")
+        check(inst_list(c) == [], "failed publication leaked a worker")
 
 
 @test
@@ -1239,10 +1232,10 @@ def test_parallel_batches_cannot_overwrite_each_other():
             for path in files:
                 Path(str(path) + ".release").touch()
             results = [task.result(timeout=10) for task in tasks]
-        check(sum(r["completed"] for r in results) == 1, f"multiple writers claimed the same output: {results}")
+        check(sum(r["succeeded"] for r in results) == 1, f"multiple writers claimed the same output: {results}")
         check(sum(r["failed"] for r in results) == 1, f"missing collision error: {results}")
         check(len(list(out.iterdir())) == 1, "publication left staging files")
-        check(c.call("list_instances") == [], "parallel batches leaked workers")
+        check(inst_list(c) == [], "parallel batches leaked workers")
 
 
 @test
@@ -1278,18 +1271,16 @@ def test_batch_convert():
         r = c.call("batch_convert", paths=[str(f) for f in files],
                    output_dir=str(out_dir), concurrency=2, max_analysis_seconds=30, _timeout=120)
 
-        check(r["total"] == 4 and r["completed"] == 4 and r["failed"] == 0, f"batch_convert: {r}")
+        check(r["total"] == 4 and r["succeeded"] == 4 and r["failed"] == 0, f"batch_convert: {r}")
         check([res["source"] for res in r["results"]] == [str(f) for f in files],
               "results were not restored to input order")
-        check(r["total_functions"] == sum(res["functions"] for res in r["results"]),
-              f"total_functions does not add up: {r['total_functions']}")
         for f, res in zip(files, r["results"]):
             produced = out_dir / f"{f.name}.i64"
             check(produced.exists(), f"missing output: {produced}")
             check(res["i64_path"] == str(produced), f"wrong reported path: {res}")
             check(res["error"] is None and res["elapsed"] >= 0, f"bad result entry: {res}")
 
-        check(c.call("list_instances") == [], "batch_convert leaked worker slots")
+        check(inst_list(c) == [], "batch_convert leaked worker slots")
 
 
 @test
@@ -1302,12 +1293,12 @@ def test_batch_convert_reports_per_file_failures():
         r = c.call("batch_convert", paths=[str(bad), str(good)],
                    output_dir=str(out_dir), concurrency=2, max_analysis_seconds=30, _timeout=120)
 
-        check(r["total"] == 2 and r["completed"] == 1 and r["failed"] == 1, f"batch_convert: {r}")
+        check(r["total"] == 2 and r["succeeded"] == 1 and r["failed"] == 1, f"batch_convert: {r}")
         failed, ok = r["results"][0], r["results"][1]
         check(failed["source"] == str(bad) and failed["error"], f"bad file not reported: {failed}")
         check(ok["source"] == str(good) and ok["error"] is None, f"good file not converted: {ok}")
         check((out_dir / "good.bin.i64").exists(), "good file produced no database")
-        check(c.call("list_instances") == [], "failed batch leaked slots")
+        check(inst_list(c) == [], "failed batch leaked slots")
 
 
 # ---- 7. Misc tool plumbing ----
@@ -1317,55 +1308,43 @@ def test_optional_params_are_forwarded():
     """Optional tool arguments reach the worker only when actually supplied."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "params.bin")
-        c.call("open_file", path=str(binary), session="s1")
+        c.call("open_file", path=str(binary), session_id="s1")
 
-        echo = c.call("find_bytes", session="s1", hex="48 8B ?? 90")
+        echo = c.call("find_bytes", session_id="s1", hex="48 8B ?? 90")
         check(echo["params"] == {"hex": "48 8B ?? 90"}, f"unset optionals leaked: {echo['params']}")
 
-        echo = c.call("find_bytes", session="s1", hex="90", start="0x401000", limit=3)
+        echo = c.call("find_bytes", session_id="s1", hex="90", start="0x401000", limit=3)
         check(echo["params"] == {"hex": "90", "start": "0x401000", "limit": 3},
               f"optionals not forwarded: {echo['params']}")
 
-        # JSON-string parameters are parsed before they reach the worker.
-        echo = c.call("type_apply_batch", session="s1",
-                      items='[{"ea":"0x401000","type":"int"}]')
+        # Structured array parameters reach the worker intact.
+        echo = c.call("set_type", session_id="s1",
+                      items=[{"ea": "0x401000", "type": "int"}])
         check(echo["params"]["items"] == [{"ea": "0x401000", "type": "int"}],
-              f"items not parsed into JSON: {echo['params']}")
+              f"items not forwarded: {echo['params']}")
 
-        echo = c.call("enum_upsert", session="s1", name="E", members='[{"name":"A","value":1}]')
+        echo = c.call("enum_upsert", session_id="s1", name="E", members=[{"name": "A", "value": 1}])
         check(echo["params"]["members"] == [{"name": "A", "value": 1}],
-              f"members not parsed into JSON: {echo['params']}")
+              f"members not forwarded: {echo['params']}")
 
 
 @test
-def test_lookup_func_sends_ea_key():
-    """The public `ea` argument is what actually reaches the worker."""
+def test_lookup_func_sends_target_key():
+    """The public `target` argument reaches the worker intact."""
     with tempfile.TemporaryDirectory() as td, McpClient() as c:
         binary = make_bin(td, "lookup.bin")
-        c.call("open_file", path=str(binary), session="s1")
-        r = c.call("lookup_func", session="s1", ea="CreateInterface")
-        check(r["ea"] == "CreateInterface", f"ea not forwarded: {r}")
-
-
-@test
-def test_server_warmup():
-    """server_warmup pings the worker and reports both probes."""
-    with tempfile.TemporaryDirectory() as td, McpClient() as c:
-        binary = make_bin(td, "warmup.bin")
-        c.call("open_file", path=str(binary), session="s1")
-        r = c.call("server_warmup", session="s1")
-        check(r["warmed_up"] is True, f"warmup: {r}")
-        check("metapc" in r["info"], f"warmup lost get_info: {r['info']}")
-        check("pong" in r["ping"], f"warmup lost ping: {r['ping']}")
+        c.call("open_file", path=str(binary), session_id="s1")
+        r = c.call("lookup_func", session_id="s1", target="CreateInterface")
+        check(r["ea"] == "CreateInterface", f"target not forwarded: {r}")
 
 
 @test
 def test_nonexistent_path_is_reported():
     """Opening a path that does not exist fails with the worker's reason."""
     with McpClient() as c:
-        r = c.call("open_file", path="/definitely/not/here.bin", session="s1", _timeout=30)
+        r = c.call("open_file", path="/definitely/not/here.bin", session_id="s1", _timeout=30)
         check(err_of(r), f"expected an error for a missing file, got {r}")
-        check(c.call("list_instances") == [], "failed open left a slot behind")
+        check(inst_list(c) == [], "failed open left a slot behind")
 
 
 # ---- Runner ----
@@ -1377,7 +1356,7 @@ def main():
     args = ap.parse_args()
 
     if not SERVER.exists():
-        raise SystemExit(f"server binary not found: {SERVER}\nRun: cargo build --release")
+        raise SystemExit(f"server binary not found: {SERVER}\nRun: scripts/build.ps1 or make rust")
     if os.name != "nt" and not os.access(MOCK_WORKER, os.X_OK):
         os.chmod(MOCK_WORKER, 0o755)
 

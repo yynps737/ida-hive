@@ -115,7 +115,7 @@ def snapshot(directory):
 def decompile_and_microcode(worker):
     result = worker.call("decompile", ea="main")
     assert "7" in result["pseudocode"] and "add_values" in result["pseudocode"], result
-    stats = worker.call("microcode_stats", ea="main", maturity="generated")
+    stats = worker.call("microcode", ea="main", maturity="generated", stats_only=True)
     assert stats["instructions"] > 0 and stats["blocks"] > 0, stats
 
 

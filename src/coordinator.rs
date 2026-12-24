@@ -1,21 +1,23 @@
+//! Pool coordinator: session/path locks, shared workers, batch conversion, shutdown.
+
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-use anyhow::{anyhow, Result};
-use tokio::sync::{watch, Mutex, RwLock, Semaphore};
-use tokio::time::Duration;
-use tracing::{info, warn};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use crate::slot::Slot;
 use crate::batch::{plan_outputs, OutputPlan, StagedOutput};
+use crate::json::Value;
 use crate::paths::worker_path;
+use crate::slot::Slot;
+use crate::sync_util::{uuid_v4, CancelToken, Semaphore};
+use crate::{log_info, log_warn};
 
 #[derive(Default)]
 struct KeyedLocks(Mutex<HashMap<String, Arc<Mutex<()>>>>);
 
 impl KeyedLocks {
-    async fn get(&self, key: &str) -> Arc<Mutex<()>> {
-        let mut map = self.0.lock().await;
+    fn get(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.0.lock().expect("keyed lock poisoned");
         map.retain(|_, v| Arc::strong_count(v) > 1);
         map.entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -26,8 +28,6 @@ impl KeyedLocks {
 pub struct CoordinatorConfig {
     pub worker_exe: String,
     pub max_slots: usize,
-    /// Bounds worker startup. Opening a raw binary blocks until IDA's initial
-    /// auto-analysis finishes, so this is sized to fail only hung workers.
     pub open_timeout: Duration,
 }
 
@@ -36,31 +36,19 @@ impl Default for CoordinatorConfig {
         Self {
             worker_exe: "ida_mcp_worker".to_string(),
             max_slots: 100,
-            open_timeout: Duration::from_mins(10),
+            open_timeout: Duration::from_secs(600),
         }
     }
 }
 
 pub struct Coordinator {
     config: CoordinatorConfig,
-    /// Session id → slot. Several sessions may share one slot.
     sessions: RwLock<HashMap<String, Arc<Slot>>>,
     slots: RwLock<Vec<Arc<Slot>>>,
-    /// Keyed by canonical path, so opens of the same binary serialize into one
-    /// worker while opens of different binaries stay parallel. A global lock would
-    /// stall the whole pool behind one large binary's analysis.
     path_locks: KeyedLocks,
-    /// Always acquired before a path lock, including in `close_session`. The
-    /// session's check, startup and publication form one operation.
     session_locks: KeyedLocks,
-    /// Shutdown cancels in-flight opens before taking exclusive lifecycle access,
-    /// so even a worker hung during startup is cleaned without waiting ten minutes.
     lifecycle: RwLock<()>,
-    shutting_down: watch::Sender<bool>,
-    /// One permit per slot, taken before a worker is spawned and released when it is
-    /// stopped or dropped. Counting `slots` instead would leave a window between the check and
-    /// the push — `start()` is slow, so concurrent opens of *different* paths would all
-    /// see room and overshoot `max_slots` together.
+    shutting_down: Arc<CancelToken>,
     capacity: Arc<Semaphore>,
 }
 
@@ -74,408 +62,349 @@ impl Coordinator {
             path_locks: KeyedLocks::default(),
             session_locks: KeyedLocks::default(),
             lifecycle: RwLock::new(()),
-            shutting_down: watch::channel(false).0,
+            shutting_down: Arc::new(CancelToken::new()),
             capacity,
         }
     }
 
-    /// The same cap `open()` enforces.
-    pub const fn max_slots(&self) -> usize {
+    pub fn max_slots(&self) -> usize {
         self.config.max_slots
     }
 
-    /// Returns the session's slot, an existing slot for the path, or a new one.
-    pub async fn open(&self, path: &str, session_id: &str) -> Result<Arc<Slot>> {
-        let _lifecycle = self.lifecycle.read().await;
-        let mut shutdown = self.shutting_down.subscribe();
-        if *shutdown.borrow() {
-            return Err(anyhow!("Coordinator is shutting down"));
-        }
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => Err(anyhow!("Coordinator is shutting down")),
-            result = self.open_inner(path, session_id) => result,
-        }
+    pub fn shutdown_token(&self) -> Arc<CancelToken> {
+        Arc::clone(&self.shutting_down)
     }
 
-    async fn open_inner(&self, path: &str, session_id: &str) -> Result<Arc<Slot>> {
-        let slock = self.session_locks.get(session_id).await;
-        let _sguard = slock.lock().await;
-        // Collapses relative paths, "./x" and symlinks onto one worker, and hands
-        // the worker an absolute path to save against. An unresolvable path is
-        // passed through so the worker reports the real open error.
+    pub fn open(&self, path: &str, session_id: &str) -> Result<Arc<Slot>, String> {
+        let _lifecycle = self.lifecycle.read().expect("lifecycle poisoned");
+        if self.shutting_down.is_cancelled() {
+            return Err("Coordinator is shutting down".to_string());
+        }
+        self.open_inner(path, session_id)
+    }
+
+    fn open_inner(&self, path: &str, session_id: &str) -> Result<Arc<Slot>, String> {
+        let slock = self.session_locks.get(session_id);
+        let _sguard = slock.lock().expect("session lock poisoned");
+
         let canonical = std::fs::canonicalize(path)
-            .map_or_else(|_| worker_path(Path::new(path)), |path| worker_path(&path));
+            .map_or_else(|_| worker_path(Path::new(path)), |p| worker_path(&p));
         let path = canonical.as_str();
 
-        let plock = self.path_locks.get(path).await;
-        let _pguard = plock.lock().await;
+        let plock = self.path_locks.get(path);
+        let _pguard = plock.lock().expect("path lock poisoned");
 
-        // Self-terminated workers are reaped here and in close_session only. Left
-        // in place they hold a slot against max_slots forever; dropping the last
-        // Arc also runs Slot::drop, which removes the private temp dir.
+        if self.shutting_down.is_cancelled() {
+            return Err("Coordinator is shutting down".to_string());
+        }
+
+        // Reap self-terminated workers before checking reuse or capacity.
         {
-            let mut slots = self.slots.write().await;
-            let mut dead_ids: Vec<String> = Vec::new();
-            for s in slots.iter() {
-                if !s.is_alive().await {
-                    dead_ids.push(s.id.clone());
-                }
-            }
+            let mut slots = self.slots.write().expect("slots poisoned");
+            let dead_ids: Vec<String> = slots
+                .iter()
+                .filter(|s| !s.is_alive())
+                .map(|s| s.id.clone())
+                .collect();
             if !dead_ids.is_empty() {
-                self.sessions.write().await.retain(|_, s| !dead_ids.contains(&s.id));
+                self.sessions
+                    .write()
+                    .expect("sessions poisoned")
+                    .retain(|_, s| !dead_ids.contains(&s.id));
                 slots.retain(|s| !dead_ids.contains(&s.id));
-                info!(pruned = dead_ids.len(), "Pruned dead worker slots");
+                log_info!("Pruned {} dead worker slot(s)", dead_ids.len());
             }
         }
 
-        // A session id reused for a different file fails loudly rather than
-        // returning the wrong binary.
         {
-            let sessions = self.sessions.read().await;
+            let sessions = self.sessions.read().expect("sessions poisoned");
             if let Some(slot) = sessions.get(session_id) {
-                if slot.is_alive().await {
+                if slot.is_alive() {
                     if slot.path == path {
                         return Ok(Arc::clone(slot));
                     }
-                    return Err(anyhow!(
-                        "Session '{}' already has a different binary open ({}). \
-                         Use a new session id or close_session first.",
+                    return Err(format!(
+                        "Session '{}' already has a different binary open ({}). Use a new session id or close_session first.",
                         session_id, slot.path
                     ));
                 }
             }
         }
 
-        // Sessions share one worker per path; the database it holds is mutable and
-        // therefore visible to all of them.
         {
-            let slots = self.slots.read().await;
+            let slots = self.slots.read().expect("slots poisoned");
             for slot in slots.iter() {
-                if slot.path == path && slot.is_alive().await {
-                    self.sessions.write().await.insert(session_id.to_string(), Arc::clone(slot));
+                if slot.path == path && slot.is_alive() {
+                    self.sessions
+                        .write()
+                        .expect("sessions poisoned")
+                        .insert(session_id.to_string(), Arc::clone(slot));
                     return Ok(Arc::clone(slot));
                 }
             }
         }
 
-        // Taken before the spawn and moved into the slot, so the seat is held for the
-        // worker's whole life and returned by stop() or Slot::drop.
-        let permit = match Arc::clone(&self.capacity).try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                return Err(anyhow!(
-                    "Max slots ({}) reached. Close a session first.",
-                    self.config.max_slots
-                ))
-            }
-        };
+        let permit = self.capacity.try_acquire_owned().ok_or_else(|| {
+            format!(
+                "Max slots ({}) reached. Close a session first.",
+                self.config.max_slots
+            )
+        })?;
 
-        let slot_id = uuid::Uuid::new_v4().to_string();
+        let slot_id = uuid_v4();
         let slot = Arc::new(Slot::new(slot_id.clone(), path.to_string()));
+        slot.start(&self.config.worker_exe, self.config.open_timeout, &self.shutting_down)?;
+        slot.hold_permit(permit);
 
-        slot.start(&self.config.worker_exe, self.config.open_timeout).await?;
-        slot.hold_permit(permit).await;
+        if self.shutting_down.is_cancelled() {
+            let _ = slot.stop();
+            return Err("Coordinator is shutting down".to_string());
+        }
 
-        // Publish both registries without an await between their mutations. A
-        // cancelled open can therefore never leave a slot without a session.
         {
-            let mut slots = self.slots.write().await;
-            let mut sessions = self.sessions.write().await;
+            let mut slots = self.slots.write().expect("slots poisoned");
+            let mut sessions = self.sessions.write().expect("sessions poisoned");
             slots.push(Arc::clone(&slot));
             sessions.insert(session_id.to_string(), Arc::clone(&slot));
         }
 
-        info!(slot = %slot_id, path = %path, session = %session_id, "New slot created");
-
+        log_info!("New slot created slot={slot_id} path={path} session={session_id}");
         Ok(slot)
     }
 
-    /// Dispatches to the session's slot.
-    pub async fn route(&self, session_id: &str, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        // The read guard must not span the command await. tokio's RwLock is
-        // write-preferring, so one in-flight wait_analysis (~610s) would block every
-        // open/route/close behind it. The slot is refcounted and outlives the guard.
-        let slot = {
-            let sessions = self.sessions.read().await;
-            sessions.get(session_id).cloned()
-        }
-        .ok_or_else(|| anyhow!("No active session: {session_id}. Use open_file first."))?;
+    pub fn route(&self, session_id: &str, method: &str, params: Value) -> Result<Value, String> {
+        let slot = self
+            .sessions
+            .read()
+            .expect("sessions poisoned")
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| format!("No active session: {session_id}. Use open_file first."))?;
 
-        if !slot.is_alive().await {
-            return Err(anyhow!("Worker for session {session_id} has died"));
+        if !slot.is_alive() {
+            return Err(format!("Worker for session {session_id} has died"));
         }
 
         let timeout = match method {
-            // Clears the worker's own bound by 10s so it reports the timeout first.
             "wait_analysis" => {
-                // Clamped into range first, so the conversion cannot lose a value.
-                // Ceiling matches IDA_MCP_OPEN_TIMEOUT's: the README's own numbers
-                // (a 198 MB binary taking ~1100 s to analyze) exceed 600 s, so a
-                // tighter clamp here would time batch_convert out on exactly the
-                // large inputs the tool exists for.
-                let max_sec = params.get("max_seconds")
-                    .and_then(serde_json::Value::as_i64)
+                let max_sec = params
+                    .get("max_seconds")
+                    .and_then(Value::as_i64)
                     .unwrap_or(300)
-                    .clamp(0, 3600)
-                    .unsigned_abs();
+                    .clamp(0, 3600) as u64;
                 Duration::from_secs(max_sec + 10)
             }
-            "decompile" | "decompile_recursive" | "analyze_batch" | "microcode" | "microcode_stats" => {
-                // Honor per-request Hex-Rays decompiler timeouts with 30s headroom,
-                // keeping at least the standard 5-minute floor and 3610s ceiling.
-                let secs = params.get("timeout_ms")
-                    .and_then(serde_json::Value::as_i64)
-                    .map_or(300, |ms| ms.clamp(0, 3_600_000).unsigned_abs() / 1000 + 30);
+            "decompile"
+            | "analyze_function"
+            | "diff_before_after"
+            | "stack_frame"
+            | "declare_stack"
+            | "infer_types"
+            | "microcode"
+            | "export_listing" => {
+                let secs = params
+                    .get("timeout_ms")
+                    .and_then(Value::as_i64)
+                    .map_or(300, |ms| (ms.clamp(0, 3_600_000) as u64) / 1000 + 30);
                 Duration::from_secs(secs.clamp(300, 3610))
             }
-            // Only bounds stuck-but-alive workers; a dead one surfaces at once via
-            // stdout close.
-            _ => Duration::from_mins(5),
+            _ => Duration::from_secs(300),
         };
 
-        slot.send_command_with_timeout(method, params, timeout).await
+        slot.send_command_with_timeout_cancel(method, params, timeout, Some(&self.shutting_down))
     }
 
-    /// Reports every slot from cached state, without querying any worker.
-    pub async fn list_slots(&self) -> Vec<SlotInfo> {
-        let slots = self.slots.read().await;
-        let mut infos = Vec::new();
-
+    pub fn list_slots(&self) -> Vec<Value> {
+        let slots = self.slots.read().expect("slots poisoned");
+        let mut out = Vec::with_capacity(slots.len());
         for slot in slots.iter() {
-            let alive = slot.is_alive().await;
-            // `ready_data` is the open-time snapshot and is never refreshed, so its
-            // `analyzing` flag stays true even once analysis has finished. The rest
-            // of the snapshot is immutable and survives.
-            let mut ready = slot.ready_data.lock().await.clone();
-            if let Some(serde_json::Value::Object(map)) = ready.as_mut() {
-                map.remove("analyzing");
+            let alive = slot.is_alive();
+            let mut ready = slot
+                .ready_data
+                .lock()
+                .expect("ready_data poisoned")
+                .clone()
+                .unwrap_or(Value::Null);
+            if ready.is_object() {
+                ready.remove("analyzing");
             }
-            infos.push(SlotInfo {
-                id: slot.id.clone(),
-                path: slot.path.clone(),
-                alive,
-                info: ready,
-            });
+            out.push(Value::from_pairs(vec![
+                ("id", Value::String(slot.id.clone())),
+                ("path", Value::String(slot.path.clone())),
+                ("alive", Value::Bool(alive)),
+                ("info", ready),
+            ]));
         }
-
-        infos
+        out
     }
 
-    /// Unmaps the session, stopping its worker only once nothing else references it.
-    pub async fn close_session(&self, session_id: &str) -> Result<()> {
-        let _lifecycle = self.lifecycle.read().await;
-        self.close_session_inner(session_id).await
+    pub fn close_session(&self, session_id: &str) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.read().expect("lifecycle poisoned");
+        self.close_session_inner(session_id)
     }
 
-    async fn close_session_inner(&self, session_id: &str) -> Result<()> {
-        let slock = self.session_locks.get(session_id).await;
-        let _sguard = slock.lock().await;
-        let slot = self.sessions.read().await.get(session_id).cloned();
-        let Some(slot) = slot else { return Ok(()); };
-        // A different session may be attaching to this same worker. Hold its path
-        // lock through the last-reference check and stop, so it cannot attach to
-        // a worker selected for teardown.
-        let plock = self.path_locks.get(&slot.path).await;
-        let _pguard = plock.lock().await;
+    fn close_session_inner(&self, session_id: &str) -> Result<(), String> {
+        let slock = self.session_locks.get(session_id);
+        let _sguard = slock.lock().expect("session lock poisoned");
+        let slot = self
+            .sessions
+            .read()
+            .expect("sessions poisoned")
+            .get(session_id)
+            .cloned();
+        let Some(slot) = slot else {
+            return Ok(());
+        };
+        let plock = self.path_locks.get(&slot.path);
+        let _pguard = plock.lock().expect("path lock poisoned");
         let slot_to_stop = {
-            let mut sessions = self.sessions.write().await;
+            let mut sessions = self.sessions.write().expect("sessions poisoned");
             match sessions.remove(session_id) {
                 Some(s) if !sessions.values().any(|o| o.id == s.id) => Some(s),
                 _ => None,
             }
         };
-
         if let Some(slot) = slot_to_stop {
-            slot.stop().await?;
-
-            let mut slots = self.slots.write().await;
+            slot.stop()?;
+            let mut slots = self.slots.write().expect("slots poisoned");
             slots.retain(|s| s.id != slot.id);
         }
-
         Ok(())
     }
 
-    /// Stops every worker and removes its database directory.
-    ///
-    /// A worker's directory is removed by `Slot::drop`, which a signal never reaches:
-    /// the default disposition for SIGTERM terminates the process without unwinding.
-    /// Since an MCP client stops its servers with a signal, every restart would
-    /// otherwise strand a database — gigabytes of it for a large binary, on a `/tmp`
-    /// that is a RAM disk on most systems.
-    pub async fn shutdown(&self) {
-        self.shutting_down.send_replace(true);
-        let _lifecycle = self.lifecycle.write().await;
-        let slots = {
-            let mut guard = self.slots.write().await;
-            self.sessions.write().await.clear();
+    pub fn shutdown(&self) {
+        self.shutting_down.cancel();
+        // Force-kill already registered slots immediately so an in-flight open or
+        // wait_analysis unblocks promptly before we acquire the lifecycle write lock.
+        let active: Vec<Arc<Slot>> = self.slots.read().expect("slots poisoned").clone();
+        for slot in &active {
+            let _ = slot.stop();
+        }
+        let _lifecycle = self.lifecycle.write().expect("lifecycle poisoned");
+        let remaining = {
+            let mut guard = self.slots.write().expect("slots poisoned");
+            self.sessions.write().expect("sessions poisoned").clear();
             std::mem::take(&mut *guard)
         };
-
-        for slot in &slots {
-            if let Err(e) = slot.stop().await {
-                warn!(slot = %slot.id, error = %e, "worker did not stop cleanly");
+        for slot in &remaining {
+            if let Err(e) = slot.stop() {
+                log_warn!("worker slot={} did not stop cleanly: {e}", slot.id);
             }
         }
     }
 
-    /// Converts each binary to .i64 under a `concurrency` cap. Results come back in
-    /// input order; a per-file failure is reported in its entry, not raised.
-    pub async fn batch_convert(
+    pub fn batch_convert(
         self: &Arc<Self>,
         paths: Vec<String>,
         output_dir: Option<String>,
         concurrency: usize,
         max_analysis_seconds: i64,
-    ) -> Vec<ConvertResult> {
+    ) -> Vec<Value> {
         let total = paths.len();
-        info!(total, concurrency, "Starting batch convert");
+        let concurrency = concurrency.max(1).min(total.max(1));
+        log_info!("Starting batch convert total={total} concurrency={concurrency}");
 
-        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let sem = Arc::new(Semaphore::new(concurrency));
         let outputs = plan_outputs(&paths, output_dir.as_deref());
-
         let mut handles = Vec::with_capacity(total);
 
         for (idx, (path, output)) in paths.into_iter().zip(outputs).enumerate() {
-            let sem = Arc::clone(&semaphore);
+            let sem = Arc::clone(&sem);
             let coord = Arc::clone(self);
-            let source = path.clone();
-
-            let handle = tokio::spawn(async move {
-                let _permit = sem.acquire().await.unwrap();
-
-                let session_id = format!("__batch_{}_{}", idx, uuid::Uuid::new_v4());
-                let start = std::time::Instant::now();
-
-                let result = coord.convert_and_publish(
-                    &path, &session_id, output, max_analysis_seconds,
-                ).await;
-
+            let handle = std::thread::spawn(move || {
+                let _permit = sem.acquire_owned();
+                let session_id = format!("__batch_{idx}_{}", uuid_v4());
+                let start = Instant::now();
+                let res = coord.convert_and_publish(&path, &session_id, output, max_analysis_seconds);
                 let elapsed = start.elapsed().as_secs_f64();
-
-                let convert_result = match result {
-                    Ok((i64_path, func_count, seg_count)) => {
-                        info!(idx, path = %path, funcs = func_count, elapsed, "Converted");
-                        ConvertResult {
-                            source: path,
-                            i64_path: Some(i64_path),
-                            functions: Some(func_count),
-                            segments: Some(seg_count),
-                            elapsed,
-                            error: None,
-                        }
+                let val = match res {
+                    Ok((i64_path, funcs, segs)) => {
+                        log_info!("Converted idx={idx} path={path} funcs={funcs} elapsed={elapsed:.2}s");
+                        Value::from_pairs(vec![
+                            ("source", Value::String(path)),
+                            ("i64_path", Value::String(i64_path)),
+                            ("functions", Value::Uint(funcs)),
+                            ("segments", Value::Uint(segs)),
+                            ("elapsed", Value::Float(elapsed)),
+                            ("error", Value::Null),
+                        ])
                     }
                     Err(e) => {
-                        warn!(idx, path = %path, error = %e, "Convert failed");
-                        ConvertResult::failed(path, elapsed, e)
+                        log_warn!("Convert failed idx={idx} path={path}: {e}");
+                        Value::from_pairs(vec![
+                            ("source", Value::String(path)),
+                            ("i64_path", Value::Null),
+                            ("functions", Value::Null),
+                            ("segments", Value::Null),
+                            ("elapsed", Value::Float(elapsed)),
+                            ("error", Value::String(e)),
+                        ])
                     }
                 };
-
-                (idx, convert_result)
+                (idx, val)
             });
-
-            handles.push((idx, source, handle));
+            handles.push(handle);
         }
 
-        // Tasks finish out of order, so the index carried through restores it.
-        let mut collected: Vec<(usize, ConvertResult)> = Vec::with_capacity(total);
-        for (idx, source, handle) in handles {
-            let pair = match handle.await {
-                Ok(pair) => pair,
-                Err(e) => (idx, ConvertResult::failed(source, 0.0, e)),
-            };
-            collected.push(pair);
+        let mut results: Vec<(usize, Value)> = Vec::with_capacity(total);
+        for (idx, h) in handles.into_iter().enumerate() {
+            match h.join() {
+                Ok(pair) => results.push(pair),
+                Err(_) => results.push((
+                    idx,
+                    Value::from_pairs(vec![
+                        ("error", Value::String("batch worker thread panicked".to_string())),
+                    ]),
+                )),
+            }
         }
-        collected.sort_by_key(|(idx, _)| *idx);
-        collected.into_iter().map(|(_, r)| r).collect()
+        results.sort_by_key(|(i, _)| *i);
+        results.into_iter().map(|(_, v)| v).collect()
     }
 
-    async fn convert_and_publish(
+    fn convert_and_publish(
         self: &Arc<Self>,
         path: &str,
         session_id: &str,
-        output: Result<OutputPlan>,
+        output: Result<OutputPlan, String>,
         max_analysis_seconds: i64,
-    ) -> Result<(String, u64, u64)> {
-        // Keep staging cleanup within shutdown's lifecycle barrier too. The watch
-        // cancels a blocked conversion before shutdown waits for this guard.
-        let _lifecycle = self.lifecycle.read().await;
-        let mut shutdown = self.shutting_down.subscribe();
-        if *shutdown.borrow() {
-            return Err(anyhow!("Coordinator is shutting down"));
+    ) -> Result<(String, u64, u64), String> {
+        let _lifecycle = self.lifecycle.read().expect("lifecycle poisoned");
+        if self.shutting_down.is_cancelled() {
+            return Err("Coordinator is shutting down".to_string());
         }
-        let convert = async {
-            let staged = output?.stage()?;
-            let result = Self::convert_single(self, path, session_id, &staged, max_analysis_seconds).await;
-            // Close on success and failure before releasing staging. Publication
-            // only happens after a confirmed save and never replaces an output.
-            let closed = self.close_session_inner(session_id).await;
-            let (functions, segments) = result?;
-            closed?;
-            staged.publish().map(|path| (path, functions, segments))
-        };
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => Err(anyhow!("Coordinator is shutting down")),
-            result = convert => result,
-        }
+        let staged = output?.stage()?;
+        let result = self.convert_single(path, session_id, &staged, max_analysis_seconds);
+        let closed = self.close_session_inner(session_id);
+        let (funcs, segs) = result?;
+        closed?;
+        staged.publish().map(|p| (p, funcs, segs))
     }
 
-    /// open → `wait_analysis` → `save_idb`, under the batch lifecycle guard.
-    async fn convert_single(
-        coord: &Arc<Self>,
+    fn convert_single(
+        &self,
         path: &str,
         session_id: &str,
         output: &StagedOutput,
         max_analysis_seconds: i64,
-    ) -> Result<(u64, u64)> {
-        coord.open_inner(path, session_id).await?;
-
-        let wait_params = serde_json::json!({"max_seconds": max_analysis_seconds});
-        let wait_result = coord.route(session_id, "wait_analysis", wait_params).await?;
-
-        let done = wait_result.get("done").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        if !done {
-            return Err(anyhow!("Analysis timed out after {max_analysis_seconds}s"));
+    ) -> Result<(u64, u64), String> {
+        self.open_inner(path, session_id)?;
+        let wait_params = Value::from_pairs(vec![("max_seconds", Value::Int(max_analysis_seconds))]);
+        let wait_res = self.route(session_id, "wait_analysis", wait_params)?;
+        if !wait_res.get("done").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(format!("Analysis timed out after {max_analysis_seconds}s"));
         }
-
-        let save_params = serde_json::json!({"output_path": output.worker_path()});
-        let save_result = coord.route(session_id, "save_idb", save_params).await?;
-
-        let success = save_result.get("success").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        if !success {
-            let detail = save_result.get("error").and_then(serde_json::Value::as_str)
+        let save_params = Value::from_pairs(vec![("output_path", Value::String(output.worker_path()))]);
+        let save_res = self.route(session_id, "save_idb", save_params)?;
+        if !save_res.get("success").and_then(Value::as_bool).unwrap_or(false) {
+            let detail = save_res
+                .get("error")
+                .and_then(Value::as_str)
                 .unwrap_or("worker did not report a reason");
-            return Err(anyhow!("save_idb failed for {path}: {detail}"));
+            return Err(format!("save_idb failed for {path}: {detail}"));
         }
-
-        let func_count = wait_result.get("functions").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        let seg_count = wait_result.get("segments").and_then(serde_json::Value::as_u64).unwrap_or(0);
-
-        Ok((func_count, seg_count))
+        let funcs = wait_res.get("functions").and_then(Value::as_u64).unwrap_or(0);
+        let segs = wait_res.get("segments").and_then(Value::as_u64).unwrap_or(0);
+        Ok((funcs, segs))
     }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ConvertResult {
-    pub source: String,
-    pub i64_path: Option<String>,
-    pub functions: Option<u64>,
-    pub segments: Option<u64>,
-    pub elapsed: f64,
-    pub error: Option<String>,
-}
-
-impl ConvertResult {
-    fn failed(source: String, elapsed: f64, error: impl std::fmt::Display) -> Self {
-        Self { source, i64_path: None, functions: None, segments: None, elapsed, error: Some(error.to_string()) }
-    }
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct SlotInfo {
-    pub id: String,
-    pub path: String,
-    pub alive: bool,
-    pub info: Option<serde_json::Value>,
 }

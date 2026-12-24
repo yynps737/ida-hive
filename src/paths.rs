@@ -1,7 +1,9 @@
+//! Cross-platform path normalization before passing paths to the worker.
+
 use std::path::Path;
 
-/// Rust canonical paths on Windows have a verbatim prefix that the worker's
-/// MSVC CRT file APIs reject. Normalize both input and staged output paths.
+/// Rust canonical paths on Windows carry a verbatim `\\?\` prefix that CRT/IDA
+/// file APIs reject. Normalize both input and staged output paths.
 pub fn worker_path(path: &Path) -> String {
     let path = path.to_string_lossy();
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {

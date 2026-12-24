@@ -1,5 +1,58 @@
 # Changelog
 
+## 3.0.0 — Zero-Cargo, Zero-CMake, Zero-Third-Party Refactor (Rust `std` + Pure C11 + SIMD ASM)
+
+Complete ground-up refactor for **IDA Pro 9.5.0** with **zero Cargo** (`Cargo.toml` and `Cargo.lock`
+removed), **zero CMake**, and **zero third-party libraries** (only OS libraries and the official
+Hex-Rays IDA 9.5.0 SDK).
+
+### Architecture
+
+- **Pure `std` Rust coordinator (`src/`)**: RFC 8259 JSON parser/serializer, MCP stdio JSON-RPC 2.0
+  (`2024-11-05`, `2025-11-25`, `2026-07-28`), semaphore/bounded-channel/oneshot/cancel primitives,
+  Windows Kill-On-Close Job Object & `BCryptGenRandom`, Unix `SIGTERM`/`SIGINT` self-pipe &
+  `/dev/urandom`, hard-link atomic `batch_convert`, compiled directly with `rustc --edition 2021`.
+- **Pure C11 worker core (`worker/c11/`)**: Arena allocator, streaming UTF-8-safe JSON writer,
+  linear-time Thompson NFA regex engine (ReDoS-immune), strict hex validation, binary stdio framing,
+  and `O(log N)` `bsearch` command dispatch (`/TC /std:c11 /W4 /WX`, `-std=c11 -Wall -Wextra -Werror`).
+- **Native SIMD Assembly kernels (`worker/asm/`)**: Win64 SSE2 (`ml64`), SysV x86-64 SSE2 (GAS),
+  and AArch64 NEON (GAS) accelerating `json_scan_plain`, `hex_encode`, `hex_decode`,
+  `find_substr_ci`, and `scan_masked`.
+- **Minimal `extern "C"` IDA 9.5 ABI bridge (`worker/abi/`)**: Strictly bridges C++17 IDA 9.5 SDK
+  headers (`<string_view>`, `qvector`, `tinfo_t`, `kcu_svc_t`/`uefi_svc_t`/`dscu_svc_t`,
+  `qexit_exc_t`) to the flat C11 ABI (`ih_ida_abi.h`). Zero JSON, zero third-party libraries.
+
+### Footprint & Performance (Windows x64)
+
+- Coordinator binary: 6.47 MB → **576.5 KB** (**11.5x smaller**).
+- Worker binary: ~1.2 MB → **366.5 KB** (**3.3x smaller**).
+- `tools/list` schema: 69,619 B (~17,405 tokens) → **33,585 B (~8,396 tokens)** (**-51.8%**).
+- ASM speedups vs pure C11: `json_scan_plain` 3.5–3.7x, `hex_encode` 4.4–7.5x, `hex_decode` 5.5–6.0x.
+
+### Surface & Quality (102 Orthogonal Tools)
+
+- Consolidated redundant v2.0.0 tools from 123 → **102 orthogonal tools** across 13 categories.
+- **New capabilities**: `exports`, `get_comment` / `set_comment(append, pseudocode)`,
+  `synth_string_set`, `export_listing(whole_disassembly)`, `reg_value(max_depth, operand)`,
+  `kc_load`, `dsc_load` / `dsc_find`, and `uefi_analyze(analyze|link_calls|set_struct)`.
+- **Security & truthfulness fixes**: `license_info` redacts raw `id`/`source_ids` by default;
+  `declare_type` returns `success: false` on parse errors; `patch_bytes` strictly rejects invalid or
+  odd-length hex; `enum_upsert` supports >80-char member names; `get_string` supports
+  `auto|utf8|utf16|utf32`; `get_global_value` respects DB endianness; truthful `matched` pagination
+  counts; `switch_info` uses `::calc_switch_cases()`; `try_blocks` covers all function chunks;
+  `trace_data_flow` enforces `max_edges`; hole-safe & overlap-deduped `find_bytes`; `kc_load`
+  validates optional `kc` collection filter; cancel-aware `Coordinator::shutdown()` cancels
+  in-flight `Slot::start()` and RPC waits immediately.
+- `batch_convert` clamps `concurrency` cleanly to `max_slots` while refusing output collisions and
+  existing-file overwrites atomically.
+
+### Build & CI
+
+- Added `scripts/build.ps1` (Windows), `Makefile` + `scripts/build.sh` (Linux/macOS, top-level
+  GNU Make 3.81 / `-j`-safe variables).
+- Rewrote `.github/workflows/ci.yml` and `release.yml` for Linux x64, Windows x64, and macOS ARM64
+  with zero Cargo and zero CMake.
+
 ## 2.0.0 — IDA 9.5.0
 
 Full native refactor targeting **IDA Pro 9.5.0** (`HexRaysSA/ida-sdk` tag `v9.5.0-release`).

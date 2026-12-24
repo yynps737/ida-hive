@@ -1,26 +1,13 @@
-# Rust
+build/
 target/
-
-# C++ build
-worker/build/
-worker/build-*/
-
-# SDK clone cache used by scripts/build_check.sh (public headers, not committed)
+worker/build*/
 worker/.ida-sdk-cache/
-
-# IDE
-.vscode/
-.idea/
-*.user
-
-# Test artifacts
-/tmp/
-*.txt.bak
 __pycache__/
-
-# OS
-Thumbs.db
+*.pyc
+*.i64
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
 .DS_Store
-
-# local run wrapper (machine-specific paths)
-ida-hive-wrapper.sh
