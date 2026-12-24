@@ -2222,6 +2222,10 @@ impl IdaMcpServer {
     }
 }
 
+// rmcp generates an async trait method with no await; its signature belongs to
+// the macro, not this implementation. Clippy 1.100+ flags it under pedantic;
+// allow unknown_lints on this item so older toolchains (e.g. 1.97) also pass.
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 #[tool_handler]
 impl ServerHandler for IdaMcpServer {
     fn get_info(&self) -> ServerInfo {
