@@ -20,67 +20,51 @@
 #include "ida_hive/params.hpp"
 #include "ida_hive/xrefs.hpp"
 
-#include <set>
+#include <algorithm>
 #include <queue>
+#include <set>
 
 namespace ida_hive {
 namespace {
 
 json cmd_analyze_function(const json &params)
 {
-    func_t &f = require_func(params);
-
-    qstring func_name;
-    get_func_name(&func_name, f.start_ea);
-    size_t fsize = (size_t)(f.end_ea - f.start_ea);
+    const func_entry_info_t fei = require_func(params, "ea", GFI_NAME);
 
     std::string pseudocode;
     if (hexrays_available())
     {
         hexrays_failure_t hf;
-        cfuncptr_t cfunc = decompile(&f, &hf);
+        cfuncptr_t cfunc = decompile_function(fei.start_ea, &hf);
         if (cfunc)
-        {
-            const strvec_t& sv = cfunc->get_pseudocode();
-            for (size_t i = 0; i < sv.size(); i++)
-            {
-                qstring clean;
-                tag_remove(&clean, sv[i].line);
-                pseudocode += clean.c_str();
-                pseudocode += "\n";
-            }
-        }
+            pseudocode = extract_pseudocode(*cfunc);
     }
 
     json callers = json::array();
     xrefblk_t xb;
-    for (bool ok = xb.first_to(f.start_ea, XREF_ALL); ok && callers.size() < 20; ok = xb.next_to())
+    for (bool ok = xb.first_to(fei.start_ea, XREF_ALL); ok && callers.size() < 20; ok = xb.next_to())
     {
         if (!xb.iscode) continue;
-        func_t* caller = get_func(xb.from);
-        if (!caller) continue;
-        qstring cname;
-        get_func_name(&cname, caller->start_ea);
-        callers.push_back({{"ea", ea_hex(caller->start_ea)}, {"name", cname.c_str()}});
+        const ea_t caller_ea = get_func_start(xb.from);
+        if (caller_ea == BADADDR) continue;
+        callers.push_back({{"ea", ea_hex(caller_ea)}, {"name", func_name_of(caller_ea)}});
     }
 
     json callees = json::array();
-    json strings = json::array();
-    std::set<ea_t> seen;
-
-    for (const call_edge_t &e : collect_callees(f.start_ea, f.end_ea))
+    for (const call_edge_t &e : collect_callees(fei.start_ea))
         callees.push_back({{"ea", ea_hex(e.callee_ea)}, {"name", func_name_of(e.callee_ea)}});
 
-    for (const string_ref_t &s : collect_string_refs(f.start_ea, f.end_ea, 20))
+    json strings = json::array();
+    for (const string_ref_t &s : collect_string_refs(fei.start_ea, 20))
         strings.push_back({{"ea", ea_hex(s.ea)}, {"string", s.text}});
 
-    qflow_chart_t fc;
-    fc.create("", &f, BADADDR, BADADDR, FC_NOEXT);
+    qflow_chart_ea_t fc;
+    fc.create("", fei.start_ea, BADADDR, BADADDR, FC_NOEXT);
 
     return {
-        {"ea",          ea_hex(f.start_ea)},
-        {"name",        func_name.c_str()},
-        {"size",        fsize},
+        {"ea",          ea_hex(fei.start_ea)},
+        {"name",        fei.get_name()},
+        {"size",        (size_t)fei.size()},
         {"pseudocode",  pseudocode},
         {"callers",     callers},
         {"callees",     callees},
@@ -89,7 +73,7 @@ json cmd_analyze_function(const json &params)
     };
 }
 
-json cmd_survey_binary(const json &params)
+json cmd_survey_binary(const json &)
 {
     qstring procname = inf_get_procname();
     size_t func_count = get_func_qty();
@@ -98,15 +82,13 @@ json cmd_survey_binary(const json &params)
     json segments = json::array();
     for (int i = 0; i < seg_count; i++)
     {
-        segment_t* seg = getnseg(i);
-        if (!seg) continue;
-        qstring sname, sclass;
-        get_segm_name(&sname, seg);
-        get_segm_class(&sclass, seg);
+        segment_info_t seg;
+        if (!get_segment_info_by_num(&seg, i, GSI_NAME | GSI_SCLASS))
+            continue;
         segments.push_back({
-            {"name", sname.c_str()}, {"class", sclass.c_str()},
-            {"start", ea_hex(seg->start_ea)}, {"end", ea_hex(seg->end_ea)},
-            {"size", (size_t)(seg->end_ea - seg->start_ea)},
+            {"name", seg.get_name()}, {"class", seg.get_sclass()},
+            {"start", ea_hex(seg.start_ea)}, {"end", ea_hex(seg.end_ea)},
+            {"size", (size_t)seg.size()},
         });
     }
 
@@ -114,17 +96,16 @@ json cmd_survey_binary(const json &params)
     std::vector<std::pair<size_t, ea_t>> func_sizes;
     for (size_t i = 0; i < func_count; i++)
     {
-        func_t* f = getn_func(i);
-        if (f) func_sizes.push_back({f->end_ea - f->start_ea, f->start_ea});
+        func_entry_info_t fei;
+        if (get_func_entry_info_by_num(&fei, i, 0))
+            func_sizes.push_back({(size_t)fei.size(), fei.start_ea});
     }
     std::sort(func_sizes.rbegin(), func_sizes.rend());
     for (size_t i = 0; i < 15 && i < func_sizes.size(); i++)
     {
-        qstring n;
-        get_func_name(&n, func_sizes[i].second);
         top_funcs.push_back({
             {"ea", ea_hex(func_sizes[i].second)},
-            {"name", n.c_str()},
+            {"name", func_name_of(func_sizes[i].second)},
             {"size", func_sizes[i].first},
         });
     }
@@ -132,12 +113,11 @@ json cmd_survey_binary(const json &params)
     int import_modules = get_import_module_qty();
 
     json top_strings = json::array();
-    string_info_t si;
-    for (size_t i = 0; get_strlist_item(&si, i) && top_strings.size() < 15; i++)
+    string_info_ex_t si;
+    for (size_t i = 0; get_strlist_item_ex(&si, i) && top_strings.size() < 15; i++)
     {
         if (si.length < 5) continue;
-        qstring str;
-        get_strlit_contents(&str, si.ea, si.length, si.type);
+        qstring str = strlist_entry_text(si);
         top_strings.push_back({
             {"ea", ea_hex(si.ea)}, {"string", str.c_str()}, {"length", si.length},
         });
@@ -223,7 +203,7 @@ json cmd_trace_data_flow(const json &params)
         {
             for (bool ok = xb.first_to(cur, XREF_ALL); ok; ok = xb.next_to())
             {
-                edges.push_back({{"from", ea_hex(xb.from)}, {"to", ea_hex(cur)}, {"type", xb.iscode ? "code" : "data"}});
+                edges.push_back({{"from", ea_hex(xb.from)}, {"to", ea_hex(xb.to)}, {"type", xb.iscode ? "code" : "data"}});
                 if (!visited.count(xb.from)) q.push({xb.from, depth + 1});
             }
         }
@@ -243,45 +223,50 @@ json cmd_analyze_component(const json &params)
     for (auto& a : addrs)
     {
         ea_t ea = parse_ea(a);
-        func_t* f = get_func(ea);
-        if (f) component_eas.insert(f->start_ea);
+        ea_t start = get_func_start(ea);
+        if (start != BADADDR) component_eas.insert(start);
     }
 
     for (ea_t fea : component_eas)
     {
-        func_t* f = get_func(fea);
-        if (!f) continue;
-
-        qstring name;
-        get_func_name(&name, f->start_ea);
+        func_entry_info_t fei;
+        if (!get_func_entry_info(&fei, fea, GFI_NAME))
+            continue;
 
         int internal_callers = 0, external_callers = 0;
         json callees_list = json::array();
-        std::set<ea_t> seen_callees;
 
         xrefblk_t xb;
-        for (bool ok = xb.first_to(f->start_ea, XREF_ALL); ok; ok = xb.next_to())
+        for (bool ok = xb.first_to(fei.start_ea, XREF_ALL); ok; ok = xb.next_to())
         {
             if (!xb.iscode) continue;
-            func_t* caller = get_func(xb.from);
-            if (!caller) continue;
-            if (component_eas.count(caller->start_ea))
+            const ea_t caller_ea = get_func_start(xb.from);
+            if (caller_ea == BADADDR) continue;
+            if (component_eas.count(caller_ea))
                 internal_callers++;
             else
                 external_callers++;
         }
 
-        for (const call_edge_t &e : collect_callees(f->start_ea, f->end_ea))
+        for (const call_edge_t &e : collect_callees(fei.start_ea))
+        {
+            const bool is_internal = component_eas.count(e.callee_ea) > 0;
             callees_list.push_back({
                 {"ea",       ea_hex(e.callee_ea)},
                 {"name",     func_name_of(e.callee_ea)},
-                {"internal", component_eas.count(e.callee_ea) > 0},
+                {"internal", is_internal},
             });
+            if (is_internal)
+                internal_edges.push_back({
+                    {"from", ea_hex(fei.start_ea)},
+                    {"to",   ea_hex(e.callee_ea)},
+                });
+        }
 
         func_summaries.push_back({
-            {"ea", ea_hex(f->start_ea)},
-            {"name", name.c_str()},
-            {"size", (size_t)(f->end_ea - f->start_ea)},
+            {"ea", ea_hex(fei.start_ea)},
+            {"name", fei.get_name()},
+            {"size", (size_t)fei.size()},
             {"internal_callers", internal_callers},
             {"external_callers", external_callers},
             {"callees", callees_list},
@@ -301,30 +286,21 @@ json cmd_diff_before_after(const json &params)
     std::string action = params.at("action").get<std::string>();
     std::string value = params.at("value").get<std::string>();
 
-    func_t* f = get_func(ea);
-    if (!f)
+    const ea_t func_ea = get_func_start(ea);
+    if (func_ea == BADADDR)
         throw std::runtime_error("No function containing address");
 
     if (!hexrays_available())
         throw std::runtime_error("Hex-Rays required for diff");
 
-    auto decompile_to_string = [](func_t* f) -> std::string {
+    auto decompile_to_string = [](ea_t target_ea) -> std::string {
         hexrays_failure_t hf;
-        cfuncptr_t cfunc = decompile(f, &hf);
+        cfuncptr_t cfunc = decompile_function(target_ea, &hf);
         if (!cfunc) return "(decompile failed)";
-        const strvec_t& sv = cfunc->get_pseudocode();
-        std::string result;
-        for (size_t i = 0; i < sv.size(); i++)
-        {
-            qstring clean;
-            tag_remove(&clean, sv[i].line);
-            result += clean.c_str();
-            result += "\n";
-        }
-        return result;
+        return extract_pseudocode(*cfunc);
     };
 
-    std::string before = decompile_to_string(f);
+    std::string before = decompile_to_string(func_ea);
 
     bool applied = false;
     if (action == "rename")
@@ -347,9 +323,9 @@ json cmd_diff_before_after(const json &params)
     }
 
     // Without this the AFTER pass returns the cached pre-edit pseudocode.
-    mark_cfunc_dirty(f->start_ea);
+    mark_cfunc_dirty(func_ea);
 
-    std::string after = decompile_to_string(f);
+    std::string after = decompile_to_string(func_ea);
 
     return {
         {"ea", ea_hex(ea)},

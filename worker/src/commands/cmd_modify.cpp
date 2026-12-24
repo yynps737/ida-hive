@@ -72,14 +72,12 @@ json cmd_define_func(const json &params)
     ea_t ea = require_ea(params);
     ea_t end = params.contains("end") ? parse_ea(params["end"]) : BADADDR;
 
-    func_t* existing = get_func(ea);
-    if (existing && existing->start_ea == ea)
+    func_entry_info_t existing;
+    if (get_func_entry_info(&existing, ea, GFI_NAME) && existing.start_ea == ea)
     {
-        qstring name;
-        get_func_name(&name, ea);
         return {
-            {"ea", ea_hex(ea)}, {"end", ea_hex(existing->end_ea)},
-            {"name", name.c_str()}, {"already_exists", true}, {"success", true},
+            {"ea", ea_hex(ea)}, {"end", ea_hex(existing.end_ea)},
+            {"name", existing.get_name()}, {"already_exists", true}, {"success", true},
         };
     }
 
@@ -87,14 +85,13 @@ json cmd_define_func(const json &params)
     if (!ok)
         throw std::runtime_error("Failed to define function at " + ea_hex(ea));
 
-    func_t* f = get_func(ea);
-    qstring name;
-    if (f) get_func_name(&name, f->start_ea);
+    func_entry_info_t created;
+    const bool has_func = get_func_entry_info(&created, ea, GFI_NAME);
 
     return {
         {"ea", ea_hex(ea)},
-        {"end", f ? ea_hex(f->end_ea) : ""},
-        {"name", f ? name.c_str() : ""},
+        {"end", has_func ? ea_hex(created.end_ea) : ""},
+        {"name", has_func ? created.get_name() : ""},
         {"already_exists", false},
         {"success", true},
     };

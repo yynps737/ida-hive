@@ -106,14 +106,20 @@ ea_t find_switch(switch_info_t *si, ea_t ea)
     if (parent != BADADDR && get_switch_info(si, parent) > 0)
         return parent;
 
-    // Bounded by the containing function: an idiom does not span one.
-    const func_t *pfn = get_func(ea);
-    if (pfn == nullptr)
+    // Bounded by the containing function's ranges (including tail chunks).
+    rangeset_t ranges;
+    if (get_func_ranges_ea(&ranges, ea) == BADADDR)
         return BADADDR;
 
-    for (ea_t cur = ea; cur < pfn->end_ea; cur = next_head(cur, pfn->end_ea))
-        if (get_switch_info(si, cur) > 0 && si->startea <= ea)
-            return cur;
+    for (const range_t &r : ranges)
+    {
+        if (r.end_ea <= ea)
+            continue;
+        ea_t start = r.start_ea > ea ? r.start_ea : ea;
+        for (ea_t cur = start; cur < r.end_ea; cur = next_head(cur, r.end_ea))
+            if (get_switch_info(si, cur) > 0 && si->startea <= ea)
+                return cur;
+    }
 
     return BADADDR;
 }
@@ -163,10 +169,10 @@ json handler_ranges(const rangevec_t &rv, const char *kind)
 // the pseudocode.
 json cmd_try_blocks(const json &params)
 {
-    func_t &f = require_func(params);
+    const func_entry_info_t fei = require_func(params);
 
     tryblks_t tbv;
-    get_tryblks(&tbv, range_t(f.start_ea, f.end_ea));
+    get_tryblks(&tbv, range_t(fei.start_ea, fei.end_ea));
 
     json blocks = json::array();
     for (size_t i = 0; i < tbv.size(); i++)
@@ -210,11 +216,11 @@ json cmd_try_blocks(const json &params)
         });
     }
 
-    return { { "ea", ea_hex(f.start_ea) }, { "count", (int)tbv.size() }, { "blocks", blocks } };
+    return { { "ea", ea_hex(fei.start_ea) }, { "count", (int)tbv.size() }, { "blocks", blocks } };
 }
 
-// IDA's own value propagation: what a register holds at an address, without reading
-// the pseudocode back.
+// IDA 9.5 value propagation using find_regname_value_info(), exposing loop
+// strides, SP deltas, and dead-end/aborted states in addition to constants.
 json cmd_reg_value(const json &params)
 {
     ea_t ea = require_ea(params);
@@ -223,6 +229,82 @@ json cmd_reg_value(const json &params)
     int regnum = str2reg(regname.c_str());
     if (regnum < 0)
         throw std::runtime_error("unknown register: " + regname);
+
+    reg_value_info_t rvi;
+    if (find_regname_value_info(&rvi, ea, regname.c_str()))
+    {
+        uint64 val = 0;
+        if (rvi.get_num(&val))
+        {
+            return {
+                { "ea",       ea_hex(ea) },
+                { "reg",      regname },
+                { "resolved", true },
+                { "value",    val },
+                { "status",   "constant" },
+            };
+        }
+
+        if (rvi.is_numloop())
+        {
+            json init_vals = json::array();
+            for (const reg_value_def_t *v = rvi.vals_begin(); v != rvi.vals_end(); ++v)
+                init_vals.push_back(v->val);
+
+            return {
+                { "ea",       ea_hex(ea) },
+                { "reg",      regname },
+                { "resolved", false },
+                { "value",    nullptr },
+                { "status",   "numloop" },
+                { "loop",     {
+                    { "stride",         rvi.get_stride() },
+                    { "initial_values", init_vals },
+                } },
+            };
+        }
+
+        if (rvi.is_spd())
+        {
+            sval_t spd = 0;
+            rvi.get_spd(&spd);
+            return {
+                { "ea",       ea_hex(ea) },
+                { "reg",      regname },
+                { "resolved", false },
+                { "value",    nullptr },
+                { "status",   "sp_delta" },
+                { "sp_delta", (int64_t)spd },
+            };
+        }
+
+        if (rvi.is_dead_end() || rvi.aborted())
+        {
+            return {
+                { "ea",       ea_hex(ea) },
+                { "reg",      regname },
+                { "resolved", false },
+                { "value",    nullptr },
+                { "status",   rvi.is_dead_end() ? "dead_end" : "aborted" },
+            };
+        }
+
+        json out = {
+            { "ea",       ea_hex(ea) },
+            { "reg",      regname },
+            { "resolved", false },
+            { "value",    nullptr },
+            { "status",   "not_constant" },
+        };
+        if (rvi.vals_size() > 0)
+        {
+            json vals = json::array();
+            for (const reg_value_def_t *v = rvi.vals_begin(); v != rvi.vals_end(); ++v)
+                vals.push_back(v->val);
+            out["values"] = vals;
+        }
+        return out;
+    }
 
     uint64 val = 0;
     int rc = find_reg_value(&val, ea, regnum);

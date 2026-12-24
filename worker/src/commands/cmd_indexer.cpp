@@ -10,9 +10,9 @@
 namespace ida_hive {
 namespace {
 
-// The index behind IDA 9.4's "Jump Anywhere": one query spanning functions, names,
-// types, segments and comments, with optional fuzzy matching. Reaching it directly
-// replaces a fan-out of per-kind list calls with a single ranked lookup.
+// The index behind IDA's "Jump Anywhere": one query spanning functions, names,
+// types, type members, segments, comments, and debug names, with optional fuzzy
+// matching.
 
 struct subindex_name_t
 {
@@ -21,12 +21,14 @@ struct subindex_name_t
 };
 
 const subindex_name_t kSubindexes[] = {
-    { SUBIDX_FUNCTIONS,                    "functions"          },
-    { SUBIDX_LTYPES,                       "types"              },
-    { SUBIDX_NAMES,                        "names"              },
-    { SUBIDX_SEGMENTS,                     "segments"           },
-    { SUBIDX_FUNCTION_COMMENTS,            "comments"           },
-    { SUBIDX_REPEATABLE_FUNCTION_COMMENTS, "repeatable_comments"},
+    { SUBIDX_FUNCTIONS,                    "functions"           },
+    { SUBIDX_LTYPES,                       "types"               },
+    { SUBIDX_LTYPE_MEMBERS,                "type_members"        },
+    { SUBIDX_NAMES,                        "names"               },
+    { SUBIDX_SEGMENTS,                     "segments"            },
+    { SUBIDX_FUNCTION_COMMENTS,            "comments"            },
+    { SUBIDX_REPEATABLE_FUNCTION_COMMENTS, "repeatable_comments" },
+    { SUBIDX_DEBUG_NAMES,                  "debug_names"         },
 };
 
 const char *subindex_to_name(subindex_typeid_t id)
@@ -81,13 +83,20 @@ json render(search_result_data_t &res)
     for (size_t i = 0; i < res.size(); i++)
     {
         const ea_t ea = res.get_ea(i);
-        out.push_back({
+        json item = {
             { "name",  res.get_name_str(i).c_str() },
             { "index", subindex_to_name(res.get_subindex(i)) },
             { "score", res.get_score(i) },
             // Types and comments carry no address of their own.
             { "ea",    ea == BADADDR ? json(nullptr) : json(ea_hex(ea)) },
-        });
+        };
+        const int type_ord = res.get_ltype_ordinal(i);
+        if (type_ord != 0)
+            item["type_ordinal"] = type_ord;
+        const int member_idx = res.get_ltype_member_idx(i);
+        if (member_idx >= 0)
+            item["member_index"] = member_idx;
+        out.push_back(item);
     }
     return out;
 }

@@ -17,17 +17,20 @@
 namespace ida_hive {
 namespace {
 
-json cmd_get_info(const json &params)
+json cmd_get_info(const json &)
 {
     qstring procname = inf_get_procname();
     return {
-        {"processor",  procname.c_str()},
-        {"bits",       inf_is_64bit() ? 64 : 32},
-        {"entry",      ea_hex(inf_get_start_ip())},
-        {"min_ea",     ea_hex(inf_get_min_ea())},
-        {"max_ea",     ea_hex(inf_get_max_ea())},
-        {"func_count", get_func_qty()},
-        {"seg_count",  get_segm_qty()},
+        {"processor",         procname.c_str()},
+        {"bits",              inf_is_64bit() ? 64 : 32},
+        {"entry",             ea_hex(inf_get_start_ip())},
+        {"min_ea",            ea_hex(inf_get_min_ea())},
+        {"max_ea",            ea_hex(inf_get_max_ea())},
+        {"func_count",        get_func_qty()},
+        {"seg_count",         get_segm_qty()},
+        {"ida_version",       ida_library_version_str()},
+        {"sdk_version",       IDA_SDK_VERSION},
+        {"decompiler_usable", hexrays_available()},
     };
 }
 
@@ -44,48 +47,44 @@ json cmd_list_funcs(const json &params)
 
     for (size_t i = 0; i < total && funcs.size() < limit; i++)
     {
-        func_t* f = getn_func(i);
-        if (!f) continue;
+        func_entry_info_t fei;
+        if (!get_func_entry_info_by_num(&fei, i, GFI_NAME))
+            continue;
 
-        qstring name;
-        get_func_name(&name, f->start_ea);
-
-        if (!filter.empty() && std::string(name.c_str()).find(filter) == std::string::npos)
+        const char* name = fei.get_name();
+        if (!filter.empty() && std::string(name).find(filter) == std::string::npos)
             continue;
 
         matched++;
         if (skipped < offset) { skipped++; continue; }
 
         funcs.push_back({
-            {"ea",   ea_hex(f->start_ea)},
-            {"name", name.c_str()},
-            {"size", (size_t)(f->end_ea - f->start_ea)},
+            {"ea",   ea_hex(fei.start_ea)},
+            {"name", name},
+            {"size", (size_t)fei.size()},
         });
     }
 
     return {{"functions", funcs}, {"total", total}, {"matched", matched}};
 }
 
-json cmd_list_segments(const json &params)
+json cmd_list_segments(const json &)
 {
     json segs = json::array();
     int qty = get_segm_qty();
 
     for (int i = 0; i < qty; i++)
     {
-        segment_t* seg = getnseg(i);
-        if (!seg) continue;
-
-        qstring seg_name, seg_class;
-        get_segm_name(&seg_name, seg);
-        get_segm_class(&seg_class, seg);
+        segment_info_t seg;
+        if (!get_segment_info_by_num(&seg, i, GSI_NAME | GSI_SCLASS))
+            continue;
 
         segs.push_back({
-            {"name",  seg_name.c_str()},
-            {"class", seg_class.c_str()},
-            {"start", ea_hex(seg->start_ea)},
-            {"end",   ea_hex(seg->end_ea)},
-            {"size",  (size_t)(seg->end_ea - seg->start_ea)},
+            {"name",  seg.get_name()},
+            {"class", seg.get_sclass()},
+            {"start", ea_hex(seg.start_ea)},
+            {"end",   ea_hex(seg.end_ea)},
+            {"size",  (size_t)seg.size()},
         });
     }
 
@@ -94,7 +93,6 @@ json cmd_list_segments(const json &params)
 
 json cmd_lookup_func(const json &params)
 {
-    // Accept either "ea" (current schema) or "target" (legacy callers).
     std::string target;
     if (params.contains("ea") && !params["ea"].is_null())
         target = params["ea"].get<std::string>();
@@ -105,23 +103,20 @@ json cmd_lookup_func(const json &params)
     ea_t ea = BADADDR;
     try { ea = (ea_t)std::stoull(target, nullptr, 0); } catch (...) {}
 
-    if (ea == BADADDR || !get_func(ea))
+    func_entry_info_t fei;
+    if (ea == BADADDR || !get_func_entry_info(&fei, ea, GFI_NAME))
+    {
         ea = resolve_name_ea(target);
-
-    if (ea == BADADDR)
-        throw std::runtime_error("Not found: " + target);
-
-    func_t* f = get_func(ea);
-    if (!f)
-        throw std::runtime_error("No function at: " + target);
-
-    qstring name;
-    get_func_name(&name, f->start_ea);
+        if (ea == BADADDR)
+            throw std::runtime_error("Not found: " + target);
+        if (!get_func_entry_info(&fei, ea, GFI_NAME))
+            throw std::runtime_error("No function at: " + target);
+    }
 
     return {
-        {"ea",   ea_hex(f->start_ea)},
-        {"name", name.c_str()},
-        {"size", (size_t)(f->end_ea - f->start_ea)},
+        {"ea",   ea_hex(fei.start_ea)},
+        {"name", fei.get_name()},
+        {"size", (size_t)fei.size()},
     };
 }
 
@@ -135,12 +130,17 @@ json cmd_save_idb(const json &params)
     else
     {
         // Targets the original input, not the live database, which is usually a
-        // private copy in a temp dir. A database saves onto itself; a raw binary
-        // saves as "<input>.i64".
+        // private copy in a temp dir. In IDA 9.5, legacy .idb inputs are upgraded
+        // to .i64 format on save, so write "<stem>.i64" instead of overwriting .idb.
         const std::string& in = g_original_input;
-        outpath = in.empty() ? std::string(get_path(PATH_TYPE_IDB))
-                : has_db_extension(in) ? in
-                                       : in + ".i64";
+        if (in.empty())
+            outpath = std::string(get_path(PATH_TYPE_IDB));
+        else if (has_idb_extension(in))
+            outpath = in.substr(0, in.size() - 4) + ".i64";
+        else if (has_db_extension(in))
+            outpath = in;
+        else
+            outpath = in + ".i64";
     }
 
     // Written to a per-worker sibling then renamed over the target. Racing workers

@@ -31,7 +31,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from platform_support import default_worker, has_runtime, process_pids, runtime_env
+from platform_support import default_server, default_worker, has_runtime, process_pids, runtime_env
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,6 +43,21 @@ CALL_TIMEOUT = 120
 def small_binaries(count):
     """Distinct small native binaries, so analysis stays in seconds."""
     found = []
+    if os.name == "nt":
+        sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        if sys32.is_dir():
+            for f in sorted(sys32.iterdir()):
+                try:
+                    if not f.is_file() or f.suffix.lower() not in (".exe", ".dll"):
+                        continue
+                    size = f.stat().st_size
+                except OSError:
+                    continue
+                if 20_000 <= size <= 120_000:
+                    found.append(f)
+                if len(found) >= count:
+                    return found
+        return found
     for d in ("/usr/bin", "/bin"):
         p = Path(d)
         if not p.is_dir():
@@ -398,7 +413,7 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
 
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--server", default=str(ROOT / "target" / "release" / "ida-hive"))
+    ap.add_argument("--server", default=str(default_server()))
     ap.add_argument("--worker", default=str(default_worker()))
     ap.add_argument("--ida", default=os.environ.get("IDABIN"))
     args = ap.parse_args()

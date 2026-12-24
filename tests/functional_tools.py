@@ -62,10 +62,11 @@ class Worker:
     def __init__(self, worker, target, db_dir, ida_path):
         self.worker, self.ida_path = worker, ida_path
         env = runtime_env(ida_path)
+        popen_kwargs = {"preexec_fn": die_with_parent} if os.name != "nt" else {}
         self.proc = subprocess.Popen(
             [str(worker), str(target), str(db_dir)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=env, text=True, bufsize=1, encoding="utf-8", errors="replace", preexec_fn=die_with_parent,
+            env=env, text=True, bufsize=1, encoding="utf-8", errors="replace", **popen_kwargs,
         )
         self.next_id = 0
         deadline = time.time() + 300
@@ -158,7 +159,7 @@ TYPE_SIZE_SRC = (
     "enum colour { RED, GREEN, BLUE = 300 };\n"
     "struct bits { unsigned a:1; unsigned b:3; unsigned c:12; };\n"
     "struct flexy { int n; char tail[]; };\n"
-    "struct __attribute__((aligned(64))) overaligned { char c; };\n"
+    "#ifdef _MSC_VER\nstruct __declspec(align(64)) overaligned { char c; };\n#else\nstruct __attribute__((aligned(64))) overaligned { char c; };\n#endif\n"
     "typedef int (*fnptr)(int, long);\n"
     "typedef int arr10[10];\n"
     "struct plain gp; plain_td gt; plain_td2 gt2; union onion go; enum colour gc;\n"
@@ -215,15 +216,22 @@ def _build_sample(w, source):
     system binaries these tests run against are stripped and carry no struct types,
     so anything type-shaped needs a sample built here.
     """
-    cc = shutil.which("cc") or shutil.which("gcc")
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("cl")
     if cc is None:
         return "no compiler for a debug-info sample (vacuous)"
 
     tmp = tempfile.mkdtemp(prefix="ida-hive-sample-")
-    c_file, binary, db = Path(tmp) / "s.c", Path(tmp) / "s", Path(tmp) / "db"
+    c_file, db = Path(tmp) / "s.c", Path(tmp) / "db"
     c_file.write_text(source)
-    if subprocess.run([cc, "-g", "-O0", "-o", str(binary), str(c_file)],
-                      capture_output=True).returncode != 0:
+    if os.name == "nt" and Path(cc).name.lower().startswith("cl"):
+        binary = Path(tmp) / "s.exe"
+        cmd = [cc, "/nologo", "/Zi", "/Od", str(c_file),
+               f"/Fe:{binary}", f"/Fo:{Path(tmp) / 's.obj'}",
+               f"/Fd:{Path(tmp) / 's.pdb'}"]
+    else:
+        binary = Path(tmp) / "s"
+        cmd = [cc, "-g", "-O0", "-o", str(binary), str(c_file)]
+    if subprocess.run(cmd, capture_output=True).returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
         return "the sample did not compile (vacuous)"
     db.mkdir()
@@ -315,7 +323,8 @@ def _(w):
     info = w("get_info")
     reg = "SP" if info["processor"].lower() == "arm" else "rsp" if info["bits"] == 64 else "esp"
     r = w("reg_value", ea=f["ea"], reg=reg)
-    assert_(r["status"] in ("constant", "not_constant", "failed"), f"bad status {r['status']}")
+    assert_(r["status"] in ("constant", "numloop", "sp_delta", "dead_end", "aborted", "not_constant", "failed"),
+            f"bad status {r['status']}")
     assert_(r["resolved"] == (r["status"] == "constant"),
             "resolved disagrees with status")
     assert_((r["value"] is not None) == r["resolved"],
@@ -484,7 +493,7 @@ def _(w):
         return built
     d, tmp = built
     try:
-        ea = next(g["ea"] for g in d("list_globals", limit=400)["globals"]
+        ea = next(g["ea"] for g in d("list_globals", filter="offset_pointer", limit=100)["globals"]
                   if g["name"] == "offset_pointer")
         kind = "off64" if d("get_info")["bits"] == 64 else "off32"
         d("clear_offset", ea=ea)
@@ -583,7 +592,7 @@ def _(w):
         return built
     d, tmp = built
     try:
-        ea = next(g["ea"] for g in d("list_globals", limit=400)["globals"] if g["name"] == "g_bits")
+        ea = next(g["ea"] for g in d("list_globals", filter="g_bits", limit=100)["globals"] if g["name"] == "g_bits")
         d("patch_bytes", ea=ea, hex="ABCDEF12")   # little-endian uint32 0x12EFCDAB
         got = {f["name"]: f for f in d("read_struct", ea=ea, struct_name="bits_t")["fields"]}
 
@@ -618,8 +627,8 @@ def _(w):
     try:
         bss = [x for x in d("list_segments")["segments"]
                if x.get("name") in (".bss", "__bss", "__common")]
-        assert_(bss, "the sample has no uninitialized-data segment")
-        start = bss[0]["start"]
+        ea = next(x["ea"] for x in d("list_globals", filter="g_bits", limit=100)["globals"] if x["name"] == "g_bits")
+        start = bss[0]["start"] if bss else ea
 
         raw = d("get_bytes", ea=start, size=32)
         assert_(raw["size"] < 32 and raw.get("truncated") is True,
@@ -630,7 +639,6 @@ def _(w):
         assert_(g.get("has_value") is False and g.get("value") is None,
                 f"an uninitialized global reported a value: {g.get('value')}")
 
-        ea = next(x["ea"] for x in d("list_globals", limit=400)["globals"] if x["name"] == "g_bits")
         d("patch_bytes", ea=ea, hex="ABCDEF12")   # 4 of the struct's bytes, no more
         st = d("read_struct", ea=ea, struct_name="bits_t")
         assert_(st.get("truncated") is True and st.get("stored") == 4,
@@ -705,7 +713,7 @@ def _(w):
         truth = sum(1 for l in body if re.search(r"(?:^|[\s,])\(%r[a-z0-9]+\)", l))
         assert_(truth > 0, "the sample compiled without a zero-displacement access")
 
-        fn = next(f for f in d("list_funcs", limit=200)["functions"] if f["name"] == "use")
+        fn = d("lookup_func", ea="use")
         got = d("xrefs_to_field", ea=fn["ea"], field_offset=0).get("refs", [])
         assert_(len(got) == truth,
                 f"field 0: objdump counts {truth} zero-displacement accesses, the tool found {len(got)}")
@@ -730,7 +738,8 @@ def _(w):
         return built
     d, tmp = built
     try:
-        run = subprocess.run([str(Path(tmp) / "s")], capture_output=True, text=True)
+        sample_exe = Path(tmp) / ("s.exe" if os.name == "nt" else "s")
+        run = subprocess.run([str(sample_exe)], capture_output=True, text=True)
         truth = {}
         for line in run.stdout.splitlines():
             parts = line.split()
@@ -752,7 +761,7 @@ def _(w):
         assert_(d("type_inspect", name="plain_td2")["is_struct"] is True,
                 "a typedef of a typedef of a struct is not reported as a struct")
         # A function type has no size; the BADSIZE sentinel must not leak.
-        fn = next(f for f in d("list_funcs", limit=300)["functions"] if f["name"] == "main")
+        fn = d("lookup_func", ea="main")
         by_ea = d("type_inspect", ea=fn["ea"])
         assert_(by_ea["is_func"] is True and by_ea["size"] is None,
                 f"a function type came back as {by_ea}")
@@ -770,7 +779,7 @@ def _(w):
     BADSIZE = 0xFFFFFFFFFFFFFFFF
     w("declare_type", decl="struct fnc_incomplete_t;")
     w("declare_type", decl="typedef int fnc_fn_t(int, long);")
-    w("declare_type", decl="struct fnc_sized_t { int a; long b; };")
+    w("declare_type", decl="struct fnc_sized_t { int a; long long b; };")
 
     seen = {}
     for name in ("fnc_incomplete_t", "fnc_fn_t", "fnc_sized_t"):
@@ -802,7 +811,7 @@ def _(w):
         return built
     d, tmp = built
     try:
-        helper = next(f for f in d("list_funcs", limit=300)["functions"] if f["name"] == "helper")
+        helper = d("lookup_func", ea="helper")
 
         if objdump is not None and platform.machine() == "x86_64":
             dis = subprocess.run([objdump, "-d", "--no-show-raw-insn", str(Path(tmp) / "s")],
@@ -846,7 +855,7 @@ def _(w):
         return built
     d, tmp = built
     try:
-        fn = next(f for f in d("list_funcs", limit=300)["functions"] if f["name"] == "cfg")
+        fn = d("lookup_func", ea="cfg")
         r = d("basic_blocks", ea=fn["ea"])
         blocks = r["blocks"]
         assert_(blocks, "the sample's cfg() produced no basic blocks")
@@ -1083,6 +1092,347 @@ def _(w):
     # The label comes from IDA's own record of the edits, not from the tag above.
     assert_(after["undo"] is not None, "can_undo is set but no label field came back")
     return "an edit after a point becomes undoable"
+
+
+# ---- IDA 9.5 features ----
+
+def _build_uefi_sample(w):
+    """Compile a minimal freestanding UEFI PE32+ driver calling gBS->LocateProtocol."""
+    cl = shutil.which("cl")
+    link = shutil.which("link")
+    if not cl or not link:
+        return None, None
+    tmp = tempfile.mkdtemp(prefix="ida-hive-uefi-")
+    c_file = Path(tmp) / "drv.c"
+    obj_file = Path(tmp) / "drv.obj"
+    efi_file = Path(tmp) / "drv.efi"
+    db = Path(tmp) / "db"
+    c_file.write_text(
+        "typedef unsigned char UINT8;\n"
+        "typedef unsigned short UINT16;\n"
+        "typedef unsigned int UINT32;\n"
+        "typedef unsigned long long UINT64;\n"
+        "typedef UINT64 EFI_STATUS;\n"
+        "typedef void *EFI_HANDLE;\n"
+        "typedef struct { UINT32 Data1; UINT16 Data2; UINT16 Data3; UINT8 Data4[8]; } EFI_GUID;\n"
+        "typedef struct { UINT64 Signature; UINT32 Revision; UINT32 HeaderSize; UINT32 CRC32; UINT32 Reserved; } EFI_TABLE_HEADER;\n"
+        "typedef EFI_STATUS (__cdecl *EFI_LOCATE_PROTOCOL)(const EFI_GUID *Protocol, void *Registration, void **Interface);\n"
+        "typedef struct { EFI_TABLE_HEADER Hdr; void *Pad[37]; EFI_LOCATE_PROTOCOL LocateProtocol; } EFI_BOOT_SERVICES;\n"
+        "typedef struct { EFI_TABLE_HEADER Hdr; void *Pad[9]; EFI_BOOT_SERVICES *BootServices; } EFI_SYSTEM_TABLE;\n"
+        "const EFI_GUID gEfiLoadedImageProtocolGuid = { 0x5B1B31A1u, 0x9562u, 0x11D2u, { 0x8Eu, 0x3Fu, 0x00u, 0xA0u, 0xC9u, 0x69u, 0x72u, 0x3Bu } };\n"
+        "EFI_BOOT_SERVICES *gBS;\n"
+        "EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {\n"
+        "  void *iface = 0;\n"
+        "  (void)ImageHandle;\n"
+        "  gBS = SystemTable->BootServices;\n"
+        "  return gBS->LocateProtocol(&gEfiLoadedImageProtocolGuid, 0, &iface);\n"
+        "}\n"
+    )
+    rc1 = subprocess.run([cl, "/nologo", "/c", "/GS-", "/O1", f"/Fo:{obj_file}", str(c_file)],
+                         capture_output=True)
+    rc2 = subprocess.run([link, "/nologo", "/SUBSYSTEM:EFI_BOOT_SERVICE_DRIVER", "/DLL",
+                          "/NODEFAULTLIB", "/ENTRY:EfiMain", f"/OUT:{efi_file}", str(obj_file)],
+                         capture_output=True) if rc1.returncode == 0 else rc1
+    if rc2.returncode != 0 or not efi_file.is_file():
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None, None
+    db.mkdir()
+    return Worker(w.worker, efi_file, db, w.ida_path), tmp
+
+
+def _uleb128(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _write_sample_dex(path):
+    """Synthesize a minimal valid DEX 035 file with class Lcom/idahive/Sample;."""
+    import hashlib
+    import struct
+    import zlib
+
+    strings = [
+        "I",
+        "III",
+        "Lcom/idahive/Sample;",
+        "Ljava/lang/Object;",
+        "Ljava/lang/String;",
+        "Sample.java",
+        "TAG",
+        "add",
+    ]
+    header_size = 0x70
+    string_ids_off = header_size
+    type_ids_off = string_ids_off + 4 * len(strings)
+    proto_ids_off = type_ids_off + 4 * 4
+    field_ids_off = proto_ids_off + 12 * 1
+    method_ids_off = field_ids_off + 8 * 1
+    class_defs_off = method_ids_off + 8 * 1
+    data_off = class_defs_off + 32 * 1
+
+    data = bytearray()
+
+    def align4():
+        while (data_off + len(data)) % 4 != 0:
+            data.append(0)
+
+    # type_list: (II)
+    align4()
+    type_list_off = data_off + len(data)
+    data += struct.pack("<IHH", 2, 0, 0)
+
+    # code_item for add(II)I: add-int v0, v1, v2; return v0
+    align4()
+    code_item_off = data_off + len(data)
+    insns = struct.pack("<HHH", 0x0090, 0x0201, 0x000F)
+    data += struct.pack("<HHHHI", 3, 2, 0, 0, 0) + struct.pack("<I", len(insns) // 2) + insns
+
+    # string_data_item entries
+    string_data_offs = []
+    for s in strings:
+        string_data_offs.append(data_off + len(data))
+        b = s.encode("utf-8")
+        data += _uleb128(len(b)) + b + b"\x00"
+
+    # class_data_item: 1 static field (TAG), 1 virtual method (add)
+    class_data_off = data_off + len(data)
+    data += (
+        _uleb128(1) + _uleb128(0) + _uleb128(0) + _uleb128(1)
+        + _uleb128(0) + _uleb128(0x0019)               # public static final TAG
+        + _uleb128(0) + _uleb128(0x0001) + _uleb128(code_item_off)  # public add
+    )
+
+    # map_list
+    align4()
+    map_off = data_off + len(data)
+    map_entries = [
+        (0x0000, 1, 0),
+        (0x0001, len(strings), string_ids_off),
+        (0x0002, 4, type_ids_off),
+        (0x0003, 1, proto_ids_off),
+        (0x0004, 1, field_ids_off),
+        (0x0005, 1, method_ids_off),
+        (0x0006, 1, class_defs_off),
+        (0x1001, 1, type_list_off),
+        (0x2001, 1, code_item_off),
+        (0x2002, len(strings), string_data_offs[0]),
+        (0x2000, 1, class_data_off),
+        (0x1000, 1, map_off),
+    ]
+    data += struct.pack("<I", len(map_entries))
+    for code, count, off in map_entries:
+        data += struct.pack("<HHII", code, 0, count, off)
+
+    data_size = len(data)
+    file_size = data_off + data_size
+
+    buf = bytearray()
+    buf += b"dex\n035\x00"
+    buf += b"\x00" * 4   # checksum placeholder
+    buf += b"\x00" * 20  # signature placeholder
+    buf += struct.pack(
+        "<IIIIIIIIIIIIIIIIIIII",
+        file_size, header_size, 0x12345678,
+        0, 0, map_off,
+        len(strings), string_ids_off,
+        4, type_ids_off,
+        1, proto_ids_off,
+        1, field_ids_off,
+        1, method_ids_off,
+        1, class_defs_off,
+        data_size, data_off,
+    )
+    assert len(buf) == header_size
+    for off in string_data_offs:
+        buf += struct.pack("<I", off)
+    for str_idx in (0, 2, 3, 4):
+        buf += struct.pack("<I", str_idx)
+    buf += struct.pack("<III", 1, 0, type_list_off)   # proto_id: (II)I
+    buf += struct.pack("<HHI", 1, 3, 6)               # field_id: Sample.TAG: String
+    buf += struct.pack("<HHI", 1, 0, 7)               # method_id: Sample.add(II)I
+    buf += struct.pack("<IIIIIIII", 1, 0x0001, 2, 0, 5, 0, class_data_off, 0)
+    buf += data
+    assert len(buf) == file_size
+
+    sig = hashlib.sha1(bytes(buf[32:])).digest()
+    buf[12:32] = sig
+    cksum = zlib.adler32(bytes(buf[12:])) & 0xFFFFFFFF
+    buf[8:12] = struct.pack("<I", cksum)
+    path.write_bytes(bytes(buf))
+
+
+@check("get_info & license_info: report IDA 9.5 version and active license")
+def _(w):
+    info = w("get_info")
+    assert_(info.get("sdk_version") == 950, f"expected sdk_version 950, got {info.get('sdk_version')}")
+    assert_(str(info.get("ida_version", "")).startswith("9.5."),
+            f"expected ida_version starting with 9.5., got {info.get('ida_version')!r}")
+    assert_(isinstance(info.get("decompiler_usable"), bool), "decompiler_usable missing")
+
+    lic = w("license_info")
+    assert_(isinstance(lic.get("valid"), bool), "license valid is not bool")
+    assert_(lic.get("sdk_version") == 950, f"license sdk_version={lic.get('sdk_version')}")
+    assert_(lic.get("decompiler_usable") == info["decompiler_usable"],
+            "license_info and get_info disagree on decompiler_usable")
+    assert_(isinstance(lic.get("add_ons"), list), "add_ons is not a list")
+    assert_(isinstance(lic.get("features"), list), "features is not a list")
+    return f"ida={info['ida_version']} valid={lic['valid']} product={lic.get('product')} addons={len(lic['add_ons'])}"
+
+
+@check("export_listing: plain, html_inline, html_classes+links, and file export")
+def _(w):
+    f = w("func_query", min_size=32, limit=1)["functions"][0]
+    plain = w("export_listing", kind="function", ea=f["ea"], format="plain")
+    assert_(plain["content"] and plain["total_length"] > 0, "empty plain export")
+
+    html_in = w("export_listing", kind="function", ea=f["ea"], format="html_inline")
+    assert_("<span" in html_in["content"] or "style=" in html_in["content"],
+            f"html_inline missing inline styling: {html_in['content'][:120]!r}")
+
+    html_cls = w("export_listing", kind="function", ea=f["ea"], format="html_classes", links=True)
+    assert_(html_cls["links"] is True and html_cls["content"], "empty html_classes export")
+
+    with tempfile.TemporaryDirectory(prefix="ida-hive-exp-") as td:
+        out_html = Path(td) / "func.html"
+        res = w("export_listing", kind="function", ea=f["ea"],
+                output_path=str(out_html), title="ida-hive-test")
+        assert_(res["success"] is True and out_html.is_file(), f"file export failed: {res}")
+        body = out_html.read_text(encoding="utf-8", errors="replace")
+        assert_("ida-hive-test" in body and "<html" in body.lower(), "exported HTML malformed")
+    return f"plain={plain['total_length']}B html={html_in['total_length']}B"
+
+
+@check("decompile: timeout_ms and recursive options succeed")
+def _(w):
+    built = _build_sample(
+        w,
+        "int leaf(int x) { return x + 41; }\n"
+        "int mid(int x) { return leaf(x) * 2; }\n"
+        "int main(int argc, char **argv) { return mid(argc); }\n",
+    )
+    if isinstance(built, str):
+        return built
+    d, tmp = built
+    try:
+        r = d("decompile", ea="main", timeout_ms=60000, recursive=True)
+        assert_(r.get("recursive") is True and isinstance(r.get("recursive_ok"), bool),
+                f"recursive flag missing: {r}")
+        assert_("mid" in r["pseudocode"], f"main pseudocode missing mid: {r['pseudocode']}")
+
+        rec = d("decompile_recursive", ea="main", max_funcs=5, max_depth=3, timeout_ms=60000)
+        assert_(rec["decompiled"] >= 2, f"expected >=2 decompiled functions: {rec}")
+        names = {fn["name"] for fn in rec["functions"] if fn["ok"]}
+        assert_("main" in names, f"root missing from decompile_recursive: {names}")
+        return f"recursive_ok={r['recursive_ok']}, bfs={rec['decompiled']} funcs"
+    finally:
+        d.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@check("strings_synthetic: returns structured synthetic string results")
+def _(w):
+    res = w("strings_synthetic", limit=50)
+    assert_(res["mode"] == "all" and res["count"] == len(res["strings"]), f"bad shape: {res}")
+    for item in res["strings"]:
+        assert_(item["ea"].startswith("0x") and "provider" in item, f"bad entry: {item}")
+    return f"{res['count']} synthetic strings"
+
+
+@check("xref_query: exact=True and exact=False both return valid results")
+def _(w):
+    f = w("list_funcs", limit=1)["functions"][0]
+    loose = w("xref_query", ea=f["ea"], direction="to", exact=False)
+    exact = w("xref_query", ea=f["ea"], direction="to", exact=True)
+    assert_(loose["exact"] is False and exact["exact"] is True, "exact flag not echoed")
+    assert_(exact["count"] <= loose["count"], "exact returned more xrefs than non-exact")
+    return f"loose={loose['count']} exact={exact['count']}"
+
+
+@check("index_status: advertises IDA 9.5 type_members and debug_names")
+def _(w):
+    s = w("index_status")
+    for idx in ("type_members", "debug_names"):
+        assert_(idx in s["indexes"], f"{idx} missing from indexes: {s['indexes']}")
+    return f"{len(s['indexes'])} indexes"
+
+
+@check("enum_upsert: bitfield=True sets bitmask flag and bitfield=False clears it")
+def _(w):
+    members = [{"name": "IH_FLAG_A", "value": 1}, {"name": "IH_FLAG_B", "value": 2}, {"name": "IH_FLAG_C", "value": 4}]
+    bm = w("enum_upsert", name="IH_BITMASK_ENUM", members=members, bitfield=True)
+    assert_(bm["success"] is True and bm["bitfield"] is True, f"expected bitmask=true: {bm}")
+    plain = w("enum_upsert", name="IH_PLAIN_ENUM", members=members, bitfield=False)
+    assert_(plain["success"] is True and plain["bitfield"] is False, f"expected bitfield=false: {plain}")
+    return "bitmask=true, plain=false"
+
+
+@check("class_list / kc_status / uefi_status: clean negative answers on plain PE")
+def _(w):
+    cls = w("class_list")
+    assert_(cls["supported"] is False, f"unexpected class model on plain PE: {cls}")
+    kc = w("kc_status")
+    assert_(kc["is_kernelcache"] is False, f"unexpected kernelcache on plain PE: {kc}")
+    uefi = w("uefi_status")
+    assert_(uefi["is_uefi"] is False, f"unexpected UEFI on plain PE: {uefi}")
+    return "all 3 cleanly report unsupported/false"
+
+
+@check("uefi: real compiled .efi driver yields modules, protocols, and GUIDs")
+def _(w):
+    built, tmp = _build_uefi_sample(w)
+    if built is None:
+        return "MSVC cl/link unavailable for UEFI fixture (vacuous)"
+    try:
+        st = built("uefi_status")
+        assert_(st["is_uefi"] is True, f"expected is_uefi=true on .efi driver: {st}")
+        mods = built("uefi_modules")
+        assert_(mods["total"] >= 1, f"expected >=1 UEFI module: {mods}")
+        guid = built("uefi_guid", guid="5B1B31A1-9562-11D2-8E3F-00A0C969723B")
+        assert_(guid["found"] is True and guid["name"], f"EfiLoadedImageProtocolGuid not resolved: {guid}")
+        protos = built("uefi_protocols")
+        ifaces = built("uefi_interfaces")
+        return f"mods={mods['total']} protos={protos['total']} ifaces={ifaces['total']} guid={guid['name']}"
+    finally:
+        built.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@check("classes: real Dalvik .dex yields class_list, class_info, render, render_member")
+def _(w):
+    tmp = tempfile.mkdtemp(prefix="ida-hive-dex-")
+    dex_path = Path(tmp) / "sample.dex"
+    db_dir = Path(tmp) / "db"
+    db_dir.mkdir()
+    _write_sample_dex(dex_path)
+    dw = Worker(w.worker, dex_path, db_dir, w.ida_path)
+    try:
+        cl = dw("class_list")
+        assert_(cl["supported"] is True and cl["total"] >= 1, f"DEX class_list failed: {cl}")
+        target = next((c for c in cl["classes"] if "Sample" in c["name"]), None)
+        assert_(target is not None, f"Sample class missing: {cl['classes']}")
+
+        info = dw("class_info", name=target["name"])
+        assert_(info["methods"], f"Sample methods empty: {info}")
+        method = info["methods"][0]
+
+        rendered = dw("class_render", name=target["name"])
+        assert_("Sample" in rendered["text"] and rendered["lines"] > 0,
+                f"class_render unexpected: {rendered}")
+
+        if method.get("ea"):
+            rm = dw("class_render_member", ea=method["ea"])
+            assert_(rm["lines"] > 0 and rm["text"], f"class_render_member empty: {rm}")
+        return f"class={target['name']} fields={len(info['fields'])} methods={len(info['methods'])}"
+    finally:
+        dw.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main():

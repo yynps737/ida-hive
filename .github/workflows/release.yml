@@ -6,7 +6,7 @@ on:
       tag:
         description: Git tag to package and attach to a release
         required: true
-        default: v1.0.4
+        default: v2.0.0
   push:
     tags:
       - "v*"
@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 env:
-  IDA_SDK_REF: 05a7724800b9e231b3edabf53c5ad4598973edb2
+  IDA_SDK_TAG: v9.5.0-release
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
@@ -37,11 +37,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build
 
-      - name: Clone IDA SDK
+      - name: Clone IDA 9.5.0 SDK
         run: |
-          git init "${RUNNER_TEMP}/ida-sdk"
-          git -C "${RUNNER_TEMP}/ida-sdk" fetch --depth 1 https://github.com/HexRaysSA/ida-sdk.git "${IDA_SDK_REF}"
-          git -C "${RUNNER_TEMP}/ida-sdk" checkout --detach FETCH_HEAD
+          git clone --branch "${IDA_SDK_TAG}" --depth 1 https://github.com/HexRaysSA/ida-sdk.git "${RUNNER_TEMP}/ida-sdk"
 
       - name: Build Linux worker
         run: |
@@ -105,20 +103,18 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Clone IDA SDK
+      - name: Clone IDA 9.5.0 SDK
         shell: pwsh
         run: |
-          git init "$env:RUNNER_TEMP\\ida-sdk"
-          git -C "$env:RUNNER_TEMP\\ida-sdk" fetch --depth 1 https://github.com/HexRaysSA/ida-sdk.git "$env:IDA_SDK_REF"
-          git -C "$env:RUNNER_TEMP\\ida-sdk" checkout --detach FETCH_HEAD
+          git clone --branch "$env:IDA_SDK_TAG" --depth 1 https://github.com/HexRaysSA/ida-sdk.git "$env:RUNNER_TEMP\ida-sdk"
 
       - name: Build Windows worker
         shell: pwsh
         run: |
           # Same as Linux: point at <root>/src, and at the platform's import
           # libraries, which live under a per-target directory.
-          $env:IDASDK = "$env:RUNNER_TEMP\\ida-sdk\\src"
-          $env:IDABIN = "$env:IDASDK\\lib\\x64_win_64"
+          $env:IDASDK = "$env:RUNNER_TEMP\ida-sdk\src"
+          $env:IDABIN = "$env:IDASDK\lib\x64_win_64"
           cmake -S worker -B worker/build
           cmake --build worker/build --config Release
 

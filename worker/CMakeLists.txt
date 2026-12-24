@@ -5,7 +5,7 @@ if(DEFINED IDASDK AND NOT DEFINED ENV{IDASDK})
     set(ENV{IDASDK} "${IDASDK}")
 endif()
 if(NOT DEFINED ENV{IDASDK})
-    message(FATAL_ERROR "IDASDK must point to the IDA SDK root (repo root or src/).")
+    message(FATAL_ERROR "IDASDK must point to the IDA 9.5 SDK root (repo root or src/).")
 endif()
 
 # Must precede project(): idasdk_init preselects MSVC so project() finds cl.exe.
@@ -17,14 +17,14 @@ endif()
 if(NOT EXISTS "${_idasdk_init}")
     message(FATAL_ERROR
         "Could not locate cmake/idasdk_init.cmake under $ENV{IDASDK}. "
-        "IDA SDK 9.4 or newer is required; 9.2/9.3 shipped bootstrap.cmake instead.")
+        "IDA SDK 9.5 or newer is required.")
 endif()
 include("${_idasdk_init}")
 # Preserve the resolved SDK when Ninja regenerates without the configure-time
 # environment (for example, after editing this file).
 set(IDASDK "$ENV{IDASDK}" CACHE PATH "IDA SDK include/cmake root" FORCE)
 
-project(ida_mcp_worker VERSION 1.0.4)
+project(ida_mcp_worker VERSION 2.0.0)
 
 # Mirrors the SDK's own src/CMakeLists.txt. CXX_EXTENSIONS and CXX_STANDARD_REQUIRED
 # are deliberately left at their defaults, matching how IDA itself is compiled;
@@ -32,7 +32,7 @@ project(ida_mcp_worker VERSION 1.0.4)
 # links the SDK.
 set(CMAKE_CXX_STANDARD 17)
 
-find_package(idasdk REQUIRED)
+find_package(idasdk 9.5 REQUIRED)
 set(IDABIN "${IDABIN}" CACHE PATH "IDA runtime directory" FORCE)
 
 ida_add_idalib(ida_mcp_worker
@@ -56,6 +56,11 @@ ida_add_idalib(ida_mcp_worker
         src/commands/cmd_signatures.cpp
         src/commands/cmd_offset.cpp
         src/commands/cmd_database.cpp
+        src/commands/cmd_classes.cpp
+        src/commands/cmd_kcu.cpp
+        src/commands/cmd_uefi.cpp
+        src/commands/cmd_license.cpp
+        src/commands/cmd_export.cpp
 )
 
 # Sources include their own headers as <ida_hive/...>, the same spelling a consumer
@@ -65,12 +70,13 @@ target_include_directories(ida_mcp_worker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/i
 # ida_add_idalib appends -w to silence the SDK headers, which also silences ours.
 # Re-enabling afterwards wins on GCC and MSVC alike, since the later flag applies;
 # SDK and nlohmann headers arrive through -isystem and stay quiet regardless.
+# Reject deprecated IDA API calls at compile time so legacy pointer APIs cannot sneak back.
 option(IDA_HIVE_WARNINGS "Enable compiler warnings for ida-hive sources" ON)
 if(IDA_HIVE_WARNINGS)
     if(MSVC)
-        target_compile_options(ida_mcp_worker PRIVATE /W4)
+        target_compile_options(ida_mcp_worker PRIVATE /W4 /we4996)
     else()
-        target_compile_options(ida_mcp_worker PRIVATE -Wall -Wextra)
+        target_compile_options(ida_mcp_worker PRIVATE -Wall -Wextra -Werror=deprecated-declarations)
     endif()
 endif()
 

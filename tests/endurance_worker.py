@@ -50,10 +50,11 @@ class Worker:
     def __init__(self, worker, target, db_dir, ida_path):
         env = runtime_env(ida_path)
         self.db_dir = Path(db_dir)
+        popen_kwargs = {"preexec_fn": die_with_parent} if os.name != "nt" else {}
         self.proc = subprocess.Popen(
             [str(worker), str(target), str(db_dir)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=env, text=True, bufsize=1, encoding="utf-8", errors="replace", preexec_fn=die_with_parent,
+            env=env, text=True, bufsize=1, encoding="utf-8", errors="replace", **popen_kwargs,
         )
         self.next_id = 1
         self.ready = None
@@ -188,7 +189,8 @@ def test_sigkill_leaves_no_tempdir(worker_path, target, ida_path, failures):
 
     contents_before = list(tmp.iterdir())
     pid = w.pid
-    os.kill(pid, signal.SIGKILL)
+    kill_sig = signal.SIGTERM if os.name == "nt" else signal.SIGKILL
+    os.kill(pid, kill_sig)
     w.proc.wait(timeout=10)
 
     time.sleep(0.5)
@@ -212,7 +214,7 @@ def test_spawn_kill_cycles(worker_path, target, ida_path, rounds, failures):
         w = Worker(worker_path, target, tmp, ida_path)
         w.call("get_info", {})
         pid = w.pid
-        w.kill(signal.SIGKILL if i % 2 else signal.SIGTERM)
+        w.kill(signal.SIGTERM if (os.name == "nt" or i % 2 == 0) else signal.SIGKILL)
         time.sleep(0.1)
         if process_running(pid):
             leaked.append(pid)

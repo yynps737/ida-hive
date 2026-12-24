@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds against the selected SDK, then runs mock and real-IDA checks. Real checks
-# are skipped without a runnable IDA installation. The public SDK is fetched when
-# $IDASDK is unset; SDK_REF selects 9.4 or the pinned 9.5 beta SDK.
+# Builds against the IDA 9.5.0 SDK, then runs mock and real-IDA checks. Real checks
+# are skipped without a runnable IDA 9.5 installation. The public SDK is fetched when
+# $IDASDK is unset.
 #
 # Usage:
 #   scripts/build_check.sh                 # full run, cloning the SDK if needed
@@ -14,8 +14,8 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-SDK_REF="${SDK_REF:-05a7724800b9e231b3edabf53c5ad4598973edb2}"
-SDK_CACHE="${SDK_CACHE:-$ROOT/worker/.ida-sdk-cache/$SDK_REF}"
+SDK_TAG="${SDK_TAG:-v9.5.0-release}"
+SDK_CACHE="${SDK_CACHE:-$ROOT/worker/.ida-sdk-cache/$SDK_TAG}"
 if [ "$(uname -s)" = "Darwin" ]; then
     default_build_dir="$ROOT/worker/build-macos"
     sdk_platform=mac
@@ -60,15 +60,13 @@ else
 fi
 
 if [ "${SKIP_WORKER:-0}" != "1" ]; then
-    step "3/10  C++ worker build against the selected IDA 9.4/9.5 SDK"
+    step "3/10  C++ worker build against the IDA 9.5.0 SDK"
 
     if [ -z "${IDASDK:-}" ]; then
         if [ ! -f "$SDK_CACHE/src/include/ida.hpp" ]; then
-            echo "  fetching public IDA SDK $SDK_REF..."
-            if git init "$SDK_CACHE" >/tmp/ida_hive_sdk.log 2>&1 \
-               && git -C "$SDK_CACHE" fetch --depth 1 \
-                    https://github.com/HexRaysSA/ida-sdk.git "$SDK_REF" >>/tmp/ida_hive_sdk.log 2>&1 \
-               && git -C "$SDK_CACHE" checkout --detach FETCH_HEAD >>/tmp/ida_hive_sdk.log 2>&1; then
+            echo "  fetching public IDA SDK $SDK_TAG..."
+            if git clone --branch "$SDK_TAG" --depth 1 \
+                    https://github.com/HexRaysSA/ida-sdk.git "$SDK_CACHE" >/tmp/ida_hive_sdk.log 2>&1; then
                 echo "  SDK ready at $SDK_CACHE"
             else
                 bad "SDK clone failed — see /tmp/ida_hive_sdk.log"; tail -15 /tmp/ida_hive_sdk.log
@@ -93,7 +91,7 @@ if [ "${SKIP_WORKER:-0}" != "1" ]; then
             bad "worker build failed — see /tmp/ida_hive_cmake.log"; tail -25 /tmp/ida_hive_cmake.log
         fi
     else
-        bad "IDASDK=$IDASDK has no cmake/idasdk_init.cmake (SDK older than 9.4?)"
+        bad "IDASDK=$IDASDK has no cmake/idasdk_init.cmake (ida-hive 2.0 requires IDA SDK 9.5+)"
     fi
 
     step "4/10  Native worker lifecycle and MCP smoke"
@@ -155,7 +153,7 @@ else
     bad "endurance test failed — see /tmp/ida_hive_endur.log"; tail -15 /tmp/ida_hive_endur.log
 fi
 
-step "8/10  Tool correctness (IDA 9.4/9.5)"
+step "8/10  Tool correctness (IDA 9.5)"
 if [ -z "$WORKER" ] || { [ ! -x "$IDABIN/idat" ] && [ ! -x "$IDABIN/ida" ]; }; then
     skipped "needs a built worker and a runnable IDA"
 elif IDABIN="$IDABIN" python3 tests/functional_tools.py --worker "$WORKER" --target "$TEST_BINARY" >/tmp/ida_hive_func.log 2>&1; then

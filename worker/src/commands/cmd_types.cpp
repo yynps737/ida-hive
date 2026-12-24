@@ -15,27 +15,36 @@
 namespace ida_hive {
 namespace {
 
-json cmd_set_type(const json &params)
+bool apply_type_string(ea_t ea, const std::string &type_str, bool quoted_names)
 {
-    ea_t ea = require_ea(params);
-    std::string type_str = params.at("type").get<std::string>();
-
     // apply_cdecl needs the trailing ';' that the documented examples omit.
     std::string cdecl_str = type_str;
     size_t last = cdecl_str.find_last_not_of(" \t\r\n");
     if (last == std::string::npos || cdecl_str[last] != ';')
         cdecl_str += ';';
 
-    bool ok = apply_cdecl(nullptr, ea, cdecl_str.c_str());
+    bool ok = false;
+    if (!quoted_names)
+        ok = apply_cdecl(nullptr, ea, cdecl_str.c_str());
 
     if (!ok)
     {
         tinfo_t tif;
-        if (parse_decl(&tif, nullptr, nullptr, type_str.c_str(), PT_SIL))
+        const int pt_flags = PT_SIL | (quoted_names ? PT_QUOTED_NAMES : 0);
+        if (parse_decl(&tif, nullptr, nullptr, type_str.c_str(), pt_flags))
             ok = apply_tinfo(ea, tif, TINFO_DEFINITE);
     }
 
-    if (!ok)
+    return ok;
+}
+
+json cmd_set_type(const json &params)
+{
+    ea_t ea = require_ea(params);
+    std::string type_str = params.at("type").get<std::string>();
+    const bool quoted_names = params.value("quoted_names", false);
+
+    if (!apply_type_string(ea, type_str, quoted_names))
         throw std::runtime_error("Failed to apply type: " + type_str);
 
     tinfo_t result_tif;
@@ -95,10 +104,12 @@ json cmd_type_inspect(const json &params)
 json cmd_declare_type(const json &params)
 {
     std::string decl = params.at("decl").get<std::string>();
+    const bool quoted_names = params.value("quoted_names", false);
+    const int hti_flags = HTI_DCL | (quoted_names ? HTI_QUOTED_NAMES : 0);
 
     // parse_decls returns an error count, negative on hard failure — never a
     // count of parsed types.
-    int count = parse_decls(nullptr, decl.c_str(), nullptr, HTI_DCL);
+    int count = parse_decls(nullptr, decl.c_str(), nullptr, hti_flags);
     if (count < 0)
         throw std::runtime_error("Failed to parse declaration");
 
@@ -179,9 +190,8 @@ json cmd_search_structs(const json &params)
 
 json cmd_infer_types(const json &params)
 {
-    func_t &f = require_func(params);
-
-    cfuncptr_t cfunc = require_decompiled(f);
+    const ea_t func_ea = require_func_ea(params);
+    cfuncptr_t cfunc = require_decompiled(func_ea);
 
     json vars = json::array();
     lvars_t* lvars = cfunc->get_lvars();
@@ -201,7 +211,7 @@ json cmd_infer_types(const json &params)
         }
     }
 
-    return {{"ea", ea_hex(f.start_ea)}, {"variables", vars}};
+    return {{"ea", ea_hex(func_ea)}, {"variables", vars}};
 }
 
 json cmd_enum_upsert(const json &params)
@@ -226,7 +236,33 @@ json cmd_enum_upsert(const json &params)
     if (count < 0)
         throw std::runtime_error("Failed to create enum: " + ename);
 
-    return {{"name", ename}, {"members", members.size()}, {"success", true}};
+    tinfo_t tif;
+    if (!tif.get_named_type(nullptr, ename.c_str()) || !tif.is_enum())
+        throw std::runtime_error("Created enum could not be reloaded: " + ename);
+
+    const tinfo_t::bitmask_cvt_stance_t stance =
+        bitfield ? tinfo_t::ENUMBM_ON : tinfo_t::ENUMBM_OFF;
+    tinfo_code_t rc = tif.set_enum_is_bitmask(stance);
+    if (bitfield && rc != TERR_OK)
+        throw std::runtime_error("Failed to set enum as bitmask: " + ename);
+
+    if (rc == TERR_OK)
+    {
+        tinfo_code_t save_rc = tif.set_named_type(nullptr, ename.c_str(), NTF_TYPE | NTF_REPLACE);
+        if (bitfield && save_rc != TERR_OK)
+            throw std::runtime_error("Failed to persist bitmask enum: " + ename);
+    }
+
+    tinfo_t verified;
+    const bool is_bitmask = verified.get_named_type(nullptr, ename.c_str())
+                         && verified.is_bitmask_enum();
+
+    return {
+        {"name",     ename},
+        {"members",  members.size()},
+        {"bitfield", is_bitmask},
+        {"success",  true},
+    };
 }
 
 json cmd_read_struct(const json &params)
@@ -252,6 +288,12 @@ json cmd_read_struct(const json &params)
     if (!tif.get_udt_details(&udt))
         throw std::runtime_error("Cannot get struct details");
 
+    // In IDA 9.5, bitfield allocation order can differ from byte endianness
+    // (per-UDT TAUDT_INVBF / inf_get_bf_order()). Keep byte assembly on inf_is_be().
+    const bf_order_t bf_order = tif.get_bf_order();
+    const bool bf_msb_first = (bf_order == BFO_MSB_TO_LSB);
+    bool has_bitfields = false;
+
     json fields = json::array();
     for (size_t i = 0; i < udt.size(); i++)
     {
@@ -271,6 +313,7 @@ json cmd_read_struct(const json &params)
         // rest, so a bitfield has to be read out of its storage unit by hand.
         if (m.is_bitfield())
         {
+            has_bitfields = true;
             bitfield_type_data_t bi;
             if (!m.type.get_bitfield_details(&bi) || bi.nbytes == 0 || bi.width == 0)
             {
@@ -303,13 +346,13 @@ json cmd_read_struct(const json &params)
                 continue;
             }
 
-            // Assembled by endianness, then shifted by the bit position the same way
-            // round: the high end of the unit is where a big-endian bitfield starts.
+            // Byte assembly follows target endianness; bit extraction follows
+            // the UDT's resolved bitfield allocation order.
             uint64 unit = 0;
             for (uint64 b = 0; b < bi.nbytes; b++)
                 unit |= (uint64)data[unit_off + b] << (inf_is_be() ? (unit_bits - 8 - b * 8) : (b * 8));
 
-            const uint64 shift = inf_is_be() ? (unit_bits - bit_in - bi.width) : bit_in;
+            const uint64 shift = bf_msb_first ? (unit_bits - bit_in - bi.width) : bit_in;
             const uint64 mask  = bi.width >= 64 ? ~0ULL : ((1ULL << bi.width) - 1);
             uint64 raw = (unit >> shift) & mask;
 
@@ -341,6 +384,8 @@ json cmd_read_struct(const json &params)
     }
 
     json out = {{"ea", ea_hex(ea)}, {"struct", sname}, {"size", ssize}, {"fields", fields}};
+    if (has_bitfields)
+        out["bitfield_order"] = bf_msb_first ? "msb_to_lsb" : "lsb_to_msb";
     if (stored < (size_t)ssize)
     {
         out["stored"]    = stored;
@@ -352,6 +397,7 @@ json cmd_read_struct(const json &params)
 json cmd_type_apply_batch(const json &params)
 {
     auto items = params.at("items");
+    const bool quoted_names = params.value("quoted_names", false);
     json results = json::array();
     int success_count = 0;
 
@@ -360,20 +406,7 @@ json cmd_type_apply_batch(const json &params)
         ea_t ea = parse_ea(item.at("ea"));
         std::string type_str = item.at("type").get<std::string>();
 
-        // Same sequence as set_type, including the ';' apply_cdecl requires.
-        std::string cdecl_str = type_str;
-        size_t last = cdecl_str.find_last_not_of(" \t\r\n");
-        if (last == std::string::npos || cdecl_str[last] != ';')
-            cdecl_str += ';';
-
-        bool ok = apply_cdecl(nullptr, ea, cdecl_str.c_str());
-        if (!ok)
-        {
-            tinfo_t tif;
-            if (parse_decl(&tif, nullptr, nullptr, type_str.c_str(), PT_SIL))
-                ok = apply_tinfo(ea, tif, TINFO_DEFINITE);
-        }
-
+        const bool ok = apply_type_string(ea, type_str, quoted_names);
         if (ok) success_count++;
 
         qstring applied;

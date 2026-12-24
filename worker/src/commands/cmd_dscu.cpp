@@ -12,7 +12,7 @@ namespace {
 
 // Apple ships system libraries pre-linked into one dyld shared cache rather than as
 // separate files, so an address alone says nothing about which image it belongs to.
-// IDA 9.4 exposes the cache structure through dscu; these tools surface it.
+// IDA exposes the cache structure through dscu; these tools surface it.
 //
 // get_dscu_svc() returns nullptr whenever the database is not a shared cache, which
 // is the normal case for every other input, so each tool reports that rather than

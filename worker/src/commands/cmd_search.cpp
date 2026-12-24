@@ -13,7 +13,6 @@
 #include "ida_hive/params.hpp"
 
 #include <regex>
-#include <set>
 
 namespace ida_hive {
 namespace {
@@ -26,11 +25,10 @@ json cmd_find_regex(const json &params)
     std::regex re(pattern_str, std::regex_constants::icase);
 
     json matches = json::array();
-    string_info_t si;
-    for (size_t i = 0; get_strlist_item(&si, i) && matches.size() < limit; i++)
+    string_info_ex_t si;
+    for (size_t i = 0; get_strlist_item_ex(&si, i) && matches.size() < limit; i++)
     {
-        qstring str;
-        get_strlit_contents(&str, si.ea, si.length, si.type);
+        qstring str = strlist_entry_text(si);
         std::string s(str.c_str());
 
         if (std::regex_search(s, re))
@@ -134,24 +132,23 @@ json cmd_func_query(const json &params)
 
     for (size_t i = 0; i < total && funcs.size() < limit; i++)
     {
-        func_t* f = getn_func(i);
-        if (!f) continue;
+        func_entry_info_t fei;
+        if (!get_func_entry_info_by_num(&fei, i, GFI_NAME))
+            continue;
 
-        size_t fsize = (size_t)(f->end_ea - f->start_ea);
+        size_t fsize = (size_t)fei.size();
         if (fsize < min_size || fsize > max_size) continue;
 
-        qstring name;
-        get_func_name(&name, f->start_ea);
-
-        if (!filter.empty() && std::string(name.c_str()).find(filter) == std::string::npos)
+        const char* name = fei.get_name();
+        if (!filter.empty() && std::string(name).find(filter) == std::string::npos)
             continue;
 
         matched++;
         if (skipped < offset) { skipped++; continue; }
 
         funcs.push_back({
-            {"ea",   ea_hex(f->start_ea)},
-            {"name", name.c_str()},
+            {"ea",   ea_hex(fei.start_ea)},
+            {"name", name},
             {"size", fsize},
         });
     }
@@ -173,7 +170,7 @@ json cmd_list_globals(const json &params)
     for (size_t i = 0; i < qty && globals.size() < limit; i++)
     {
         ea_t ea = get_nlist_ea(i);
-        if (get_func(ea)) continue; // skip functions
+        if (get_func_start(ea) != BADADDR) continue; // skip functions
 
         const char* name = get_nlist_name(i);
         if (!name) continue;
@@ -249,13 +246,13 @@ json cmd_entity_query(const json &params)
         size_t total = get_func_qty();
         for (size_t i = 0; i < total && entities.size() < limit; i++)
         {
-            func_t* f = getn_func(i);
-            if (!f) continue;
-            qstring name;
-            get_func_name(&name, f->start_ea);
-            if (!filter.empty() && std::string(name.c_str()).find(filter) == std::string::npos) continue;
-            entities.push_back({{"ea", ea_hex(f->start_ea)}, {"name", name.c_str()},
-                {"size", (size_t)(f->end_ea - f->start_ea)}, {"kind", "function"}});
+            func_entry_info_t fei;
+            if (!get_func_entry_info_by_num(&fei, i, GFI_NAME))
+                continue;
+            const char* name = fei.get_name();
+            if (!filter.empty() && std::string(name).find(filter) == std::string::npos) continue;
+            entities.push_back({{"ea", ea_hex(fei.start_ea)}, {"name", name},
+                {"size", (size_t)fei.size()}, {"kind", "function"}});
         }
     }
     else if (kind == "globals")
@@ -264,7 +261,7 @@ json cmd_entity_query(const json &params)
         for (size_t i = 0; i < qty && entities.size() < limit; i++)
         {
             ea_t ea = get_nlist_ea(i);
-            if (get_func(ea)) continue;
+            if (get_func_start(ea) != BADADDR) continue;
             const char* name = get_nlist_name(i);
             if (!name) continue;
             if (!filter.empty() && std::string(name).find(filter) == std::string::npos) continue;
@@ -273,11 +270,10 @@ json cmd_entity_query(const json &params)
     }
     else if (kind == "strings")
     {
-        string_info_t si;
-        for (size_t i = 0; get_strlist_item(&si, i) && entities.size() < limit; i++)
+        string_info_ex_t si;
+        for (size_t i = 0; get_strlist_item_ex(&si, i) && entities.size() < limit; i++)
         {
-            qstring str;
-            get_strlit_contents(&str, si.ea, si.length, si.type);
+            qstring str = strlist_entry_text(si);
             std::string s(str.c_str());
             if (!filter.empty() && s.find(filter) == std::string::npos) continue;
             entities.push_back({{"ea", ea_hex(si.ea)}, {"string", s},
@@ -293,7 +289,7 @@ json cmd_entity_query(const json &params)
             get_import_module_name(&mod_name, i);
             struct Ctx { json* e; size_t limit; std::string filter; const char* mod; };
             Ctx ctx = {&entities, limit, filter, mod_name.c_str()};
-            enum_import_names(i, [](ea_t ea, const char* name, uval_t ord, void* p) -> int {
+            enum_import_names(i, [](ea_t ea, const char* name, uval_t, void* p) -> int {
                 auto* c = (Ctx*)p;
                 if (c->e->size() >= c->limit) return 0;
                 std::string n = name ? name : "";

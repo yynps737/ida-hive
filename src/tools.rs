@@ -257,12 +257,78 @@ pub struct InsnQueryReq {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DecompileReq {
+    #[schemars(description = "Address in hex (e.g. '0x1400010A0') or a function/symbol name")]
+    pub ea: String,
+    #[serde(default)]
+    #[schemars(description = "Per-call Hex-Rays decompiler timeout in milliseconds (0 disables, max 3600000)")]
+    pub timeout_ms: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Also recursively decompile callees into cache using VDRUN_RECURSIVE")]
+    pub recursive: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DecompileRecursiveReq {
+    #[schemars(description = "Root function address in hex or symbol name")]
+    pub ea: String,
+    #[serde(default)]
+    #[schemars(description = "Maximum number of functions to decompile (default 10, max 50)")]
+    pub max_funcs: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Maximum callee depth to follow (default 3, max 10)")]
+    pub max_depth: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Include full pseudocode for each function (default true)")]
+    pub include_pseudocode: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Skip FLIRT library callees (default true; root is never skipped)")]
+    pub skip_library: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Per-call Hex-Rays decompiler timeout in milliseconds (0 disables, max 3600000)")]
+    pub timeout_ms: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct XrefsToReq {
+    #[schemars(description = "Address in hex (e.g. '0x1400010A0') or a function/symbol name")]
+    pub ea: String,
+    #[serde(default)]
+    #[schemars(description = "When true, return only xrefs to the exact address (XREF_EXACT); excludes ARM Thumb/MIPS16 ea|1 variants")]
+    pub exact: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AnalyzeBatchReq {
+    #[schemars(description = "Array of function addresses")]
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    #[schemars(description = "Per-call Hex-Rays decompiler timeout in milliseconds (0 disables, max 3600000)")]
+    pub timeout_ms: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SetTypeReq {
     #[schemars(description = "Address")]
     pub ea: String,
     #[serde(rename = "type")]
     #[schemars(description = "C type string")]
     pub r#type: String,
+    #[serde(default)]
+    #[schemars(description = "Allow quoted type/member names (`...` or \"...\") via PT_QUOTED_NAMES")]
+    pub quoted_names: Option<bool>,
     #[serde(default)]
     #[schemars(description = "Session")]
     pub session: Option<String>,
@@ -285,6 +351,9 @@ pub struct TypeInspectReq {
 pub struct DeclareTypeReq {
     #[schemars(description = "C declaration (e.g. 'struct Foo { int x; float y; };')")]
     pub decl: String,
+    #[serde(default)]
+    #[schemars(description = "Allow quoted type/member names (`...` or \"...\") via HTI_QUOTED_NAMES")]
+    pub quoted_names: Option<bool>,
     #[serde(default)]
     #[schemars(description = "Session")]
     pub session: Option<String>,
@@ -411,6 +480,9 @@ pub struct XrefQueryReq {
     #[schemars(description = "Code refs only")]
     pub code_only: Option<bool>,
     #[serde(default)]
+    #[schemars(description = "When true, match only exact target address on incoming xrefs (XREF_EXACT)")]
+    pub exact: Option<bool>,
+    #[serde(default)]
     #[schemars(description = "Max results")]
     pub limit: Option<i64>,
     #[serde(default)]
@@ -474,6 +546,9 @@ pub struct EnumUpsertReq {
     #[schemars(description = "JSON array of {name, value} members")]
     pub members: String,
     #[serde(default)]
+    #[schemars(description = "Convert enum to a bitmask enum via IDA 9.5 set_enum_is_bitmask")]
+    pub bitfield: Option<bool>,
+    #[serde(default)]
     #[schemars(description = "Session")]
     pub session: Option<String>,
 }
@@ -493,6 +568,9 @@ pub struct ReadStructReq {
 pub struct TypeApplyBatchReq {
     #[schemars(description = "JSON array of {ea, type} items")]
     pub items: String,
+    #[serde(default)]
+    #[schemars(description = "Allow quoted type/member names (`...` or \"...\") via PT_QUOTED_NAMES")]
+    pub quoted_names: Option<bool>,
     #[serde(default)]
     #[schemars(description = "Session")]
     pub session: Option<String>,
@@ -538,7 +616,7 @@ pub struct GetGlobalValueReq {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct WaitAnalysisReq {
     #[serde(default)]
-    #[schemars(description = "Max seconds to wait (default 300, max 600)")]
+    #[schemars(description = "Max seconds to wait (default 300, max 3600)")]
     pub max_seconds: Option<i64>,
     #[serde(default)]
     #[schemars(description = "Session identifier")]
@@ -570,6 +648,9 @@ pub struct MicrocodeReq {
     #[serde(default)]
     #[schemars(description = "Maximum microinstructions to return")]
     pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Per-call Hex-Rays timeout in milliseconds (0 disables, max 3600000)")]
+    pub timeout_ms: Option<i64>,
     #[serde(default)]
     #[schemars(description = "Session identifier")]
     pub session: Option<String>,
@@ -632,7 +713,7 @@ pub struct FunctionOriginsReq {
 pub struct SetFuncFlagReq {
     #[schemars(description = "Address in hex or a function/symbol name")]
     pub ea: String,
-    #[schemars(description = "Flag name: library, thunk, noret, static, hidden, outline, far, frame")]
+    #[schemars(description = "Flag name: noret, far, library, static, frame, userfar, hidden, thunk, bottombp, noret_pending, sp_ready, fuzzy_sp, purged_ok, tail, lumina, outline, reanalyze, unwind, catch, oversized")]
     pub flag: String,
     #[serde(default)]
     #[schemars(description = "Set the flag when true (default), clear it when false")]
@@ -709,7 +790,7 @@ pub struct IndexSearchReq {
 pub struct IndexSearchKindReq {
     #[schemars(description = "Text to search for")]
     pub query: String,
-    #[schemars(description = "Index to search: functions, types, names, segments, comments, repeatable_comments")]
+    #[schemars(description = "Index to search: functions, types, type_members, names, segments, comments, repeatable_comments, debug_names")]
     pub index: String,
     #[serde(default)]
     #[schemars(description = "Matching mode: substring (default) or fuzzy")]
@@ -852,6 +933,303 @@ pub struct UndoPointReq {
     pub session: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StringsSyntheticReq {
+    #[serde(default)]
+    #[schemars(description = "Exact address (or instruction address when related=true)")]
+    pub ea: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "When true with ea, find synthetic strings used or built by the instruction at ea")]
+    pub related: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Range start address")]
+    pub start: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Range end address (exclusive)")]
+    pub end: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by provider name: decompiler, swift, or custom provider label")]
+    pub provider: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Maximum results (default 100)")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ClassListReq {
+    #[serde(default)]
+    #[schemars(description = "Wildcard pattern (* ?) on fully qualified class name")]
+    pub filter: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Return only the class owning the member at this address")]
+    pub ea: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Omit nested classes")]
+    pub toplevel_only: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Include CLF_HIDDEN classes")]
+    pub include_hidden: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Maximum classes to return (default 200)")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ClassInfoReq {
+    #[schemars(description = "Fully qualified class name")]
+    pub name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional metadata address to disambiguate duplicate class names")]
+    pub ea: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Skip rendering declaration/attribute/value text (GCI_NO_TEXT)")]
+    pub no_text: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ClassRenderReq {
+    #[schemars(description = "Fully qualified class name")]
+    pub name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional metadata address to disambiguate duplicate class names")]
+    pub ea: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Render methods as bodyless declarations (RCF_NO_BODIES)")]
+    pub no_bodies: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Omit nested classes (RCF_NO_NESTED)")]
+    pub no_nested: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Omit annotation/attribute lines (RCF_NO_ATTRS)")]
+    pub no_attrs: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ClassRenderMemberReq {
+    #[schemars(description = "Member entity address (method function/import entry or static field global)")]
+    pub ea: String,
+    #[serde(default)]
+    #[schemars(description = "Render methods as bodyless declarations (RCF_NO_BODIES)")]
+    pub no_bodies: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Omit nested classes (RCF_NO_NESTED)")]
+    pub no_nested: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Omit annotation/attribute lines (RCF_NO_ATTRS)")]
+    pub no_attrs: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct KcKextsReq {
+    #[serde(default)]
+    #[schemars(description = "Collection filter: boot, system, or aux")]
+    pub kc: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Substring filter on bundle identifier")]
+    pub filter: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Only KEXTs already mapped into the database")]
+    pub loaded_only: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Maximum KEXTs to return (default 200)")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct KcKextInfoReq {
+    #[schemars(description = "KEXT bundle identifier (e.g. 'com.apple.kernel')")]
+    pub name: String,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct KcFindReq {
+    #[schemars(description = "Substring to search for across kernelcache KEXTs")]
+    pub query: String,
+    #[serde(default)]
+    #[schemars(description = "Search kind: symbol (default) or string")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Only search mapped KEXTs")]
+    pub loaded_only: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Case-insensitive match")]
+    pub case_insensitive: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Also search linked collections")]
+    pub scope_linked: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "For string search, scan every section rather than only string sections")]
+    pub all_sections: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Maximum matches to return (default 100)")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct KcKallocViewsReq {
+    #[serde(default)]
+    #[schemars(description = "Specific descriptor address")]
+    pub ea: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by allocated type name")]
+    pub type_name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Maximum descriptors to return (default 200)")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UefiModulesReq {
+    #[serde(default)]
+    #[schemars(description = "Substring filter on module name")]
+    pub filter: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Maximum modules to return (default 200)")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UefiProtocolsReq {
+    #[serde(default)]
+    #[schemars(description = "Protocol event kind: install, uninstall, locate, or notify")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Substring filter on GUID text")]
+    pub guid: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Substring filter on GUID name")]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by module index")]
+    pub module: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Maximum events to return (default 200)")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UefiInterfacesReq {
+    #[serde(default)]
+    #[schemars(description = "Substring filter on interface struct name")]
+    pub struct_name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by module index")]
+    pub module: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Maximum interfaces to return (default 200)")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UefiMemberXrefsReq {
+    #[schemars(description = "Protocol structure name (e.g. 'EFI_BOOT_SERVICES')")]
+    pub struct_name: String,
+    #[serde(default)]
+    #[schemars(description = "Member name within the struct")]
+    pub member: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Byte offset of the member (alternative to member name)")]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UefiGuidReq {
+    #[serde(default)]
+    #[schemars(description = "GUID string in registry format")]
+    pub guid: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "GUID name in IDA's UEFI GUID database")]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Address to read a 16-byte EFI_GUID from")]
+    pub ea: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExportListingReq {
+    #[serde(default)]
+    #[schemars(description = "Export scope: function (default), pseudocode, disasm_range, item, type, or all_types")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Output format: plain (default), html_inline, html_classes, or tagged")]
+    pub format: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Emit in-document HTML anchors/links (LLF_LINKS)")]
+    pub links: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Expand collapsed lines")]
+    pub expand: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Target address (for function, pseudocode, item)")]
+    pub ea: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Start address (for disasm_range)")]
+    pub start: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "End address (exclusive, for disasm_range)")]
+    pub end: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Multiple addresses (for function, pseudocode, item)")]
+    pub addresses: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "Local type name (for kind='type')")]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Local type ordinal (for kind='type')")]
+    pub ordinal: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "HTML document title")]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Write a complete HTML document to this path instead of returning inline text")]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Session identifier")]
+    pub session: Option<String>,
+}
+
 // ---- Tools ----
 
 #[tool_router]
@@ -928,9 +1306,23 @@ impl IdaMcpServer {
 
     // ---- Analysis ----
 
-    #[tool(description = "Decompile function at address to C pseudocode using Hex-Rays decompiler. Returns complete pseudocode text.")]
-    async fn decompile(&self, Parameters(EaReq { ea, session }): Parameters<EaReq>) -> String {
-        route(&self.coordinator, session, "decompile", serde_json::json!({"ea": ea})).await
+    #[tool(description = "Decompile function at address to C pseudocode using Hex-Rays decompiler. Supports per-call timeout_ms and recursive cache population via VDRUN_RECURSIVE.")]
+    async fn decompile(&self, Parameters(DecompileReq { ea, timeout_ms, recursive, session }): Parameters<DecompileReq>) -> String {
+        let mut params = serde_json::json!({"ea": ea});
+        if let Some(t) = timeout_ms { params["timeout_ms"] = t.into(); }
+        if let Some(r) = recursive { params["recursive"] = r.into(); }
+        route(&self.coordinator, session, "decompile", params).await
+    }
+
+    #[tool(description = "Recursively decompile a root function and its reachable callees in BFS order, bounded by max_funcs and max_depth.")]
+    async fn decompile_recursive(&self, Parameters(DecompileRecursiveReq { ea, max_funcs, max_depth, include_pseudocode, skip_library, timeout_ms, session }): Parameters<DecompileRecursiveReq>) -> String {
+        let mut params = serde_json::json!({"ea": ea});
+        if let Some(v) = max_funcs { params["max_funcs"] = v.into(); }
+        if let Some(v) = max_depth { params["max_depth"] = v.into(); }
+        if let Some(v) = include_pseudocode { params["include_pseudocode"] = v.into(); }
+        if let Some(v) = skip_library { params["skip_library"] = v.into(); }
+        if let Some(v) = timeout_ms { params["timeout_ms"] = v.into(); }
+        route(&self.coordinator, session, "decompile_recursive", params).await
     }
 
     #[tool(description = "Disassemble instructions at address. Returns assembly lines with addresses and sizes.")]
@@ -940,9 +1332,11 @@ impl IdaMcpServer {
         route(&self.coordinator, session, "disasm", params).await
     }
 
-    #[tool(description = "Find all cross-references pointing TO an address (who calls/references this?)")]
-    async fn xrefs_to(&self, Parameters(EaReq { ea, session }): Parameters<EaReq>) -> String {
-        route(&self.coordinator, session, "xrefs_to", serde_json::json!({"ea": ea})).await
+    #[tool(description = "Find all cross-references pointing TO an address (who calls/references this?). Set exact=true to exclude ARM Thumb/MIPS16 ea|1 variants via XREF_EXACT.")]
+    async fn xrefs_to(&self, Parameters(XrefsToReq { ea, exact, session }): Parameters<XrefsToReq>) -> String {
+        let mut params = serde_json::json!({"ea": ea});
+        if let Some(x) = exact { params["exact"] = x.into(); }
+        route(&self.coordinator, session, "xrefs_to", params).await
     }
 
     #[tool(description = "Find all cross-references FROM an address (what does this reference?)")]
@@ -1097,8 +1491,10 @@ impl IdaMcpServer {
     // ---- Types ----
 
     #[tool(description = "Apply a C type declaration to an address (e.g. 'int __fastcall foo(int a1)')")]
-    async fn set_type(&self, Parameters(SetTypeReq { ea, r#type, session }): Parameters<SetTypeReq>) -> String {
-        route(&self.coordinator, session, "set_type", serde_json::json!({"ea": ea, "type": r#type})).await
+    async fn set_type(&self, Parameters(SetTypeReq { ea, r#type, quoted_names, session }): Parameters<SetTypeReq>) -> String {
+        let mut p = serde_json::json!({"ea": ea, "type": r#type});
+        if let Some(q) = quoted_names { p["quoted_names"] = q.into(); }
+        route(&self.coordinator, session, "set_type", p).await
     }
 
     #[tool(description = "Inspect type information at an address or by type name")]
@@ -1110,8 +1506,10 @@ impl IdaMcpServer {
     }
 
     #[tool(description = "Parse and add C type declarations to the local type library")]
-    async fn declare_type(&self, Parameters(DeclareTypeReq { decl, session }): Parameters<DeclareTypeReq>) -> String {
-        route(&self.coordinator, session, "declare_type", serde_json::json!({"decl": decl})).await
+    async fn declare_type(&self, Parameters(DeclareTypeReq { decl, quoted_names, session }): Parameters<DeclareTypeReq>) -> String {
+        let mut p = serde_json::json!({"decl": decl});
+        if let Some(q) = quoted_names { p["quoted_names"] = q.into(); }
+        route(&self.coordinator, session, "declare_type", p).await
     }
 
     #[tool(description = "Search local types by name pattern")]
@@ -1224,11 +1622,12 @@ impl IdaMcpServer {
         route(&self.coordinator, session, "entity_query", p).await
     }
 
-    #[tool(description = "Unified xref query with direction and type filtering")]
-    async fn xref_query(&self, Parameters(XrefQueryReq { ea, direction, code_only, limit, session }): Parameters<XrefQueryReq>) -> String {
+    #[tool(description = "Unified xref query with direction, type, and exact-address (XREF_EXACT) filtering")]
+    async fn xref_query(&self, Parameters(XrefQueryReq { ea, direction, code_only, exact, limit, session }): Parameters<XrefQueryReq>) -> String {
         let mut p = serde_json::json!({"ea": ea});
         if let Some(d) = direction { p["direction"] = d.into(); }
         if let Some(c) = code_only { p["code_only"] = c.into(); }
+        if let Some(x) = exact { p["exact"] = x.into(); }
         if let Some(l) = limit { p["limit"] = l.into(); }
         route(&self.coordinator, session, "xref_query", p).await
     }
@@ -1240,9 +1639,11 @@ impl IdaMcpServer {
         route(&self.coordinator, session, "xrefs_to_field", p).await
     }
 
-    #[tool(description = "Batch decompile multiple functions at once")]
-    async fn analyze_batch(&self, Parameters(AddressesReq { addresses, session }): Parameters<AddressesReq>) -> String {
-        route(&self.coordinator, session, "analyze_batch", serde_json::json!({"addresses": addresses})).await
+    #[tool(description = "Batch decompile multiple functions at once, with optional per-call timeout_ms")]
+    async fn analyze_batch(&self, Parameters(AnalyzeBatchReq { addresses, timeout_ms, session }): Parameters<AnalyzeBatchReq>) -> String {
+        let mut p = serde_json::json!({"addresses": addresses});
+        if let Some(t) = timeout_ms { p["timeout_ms"] = t.into(); }
+        route(&self.coordinator, session, "analyze_batch", p).await
     }
 
     #[tool(description = "Export function info with optional prototypes")]
@@ -1264,11 +1665,12 @@ impl IdaMcpServer {
             serde_json::json!({"ea": ea, "action": action, "value": value})).await
     }
 
-    #[tool(description = "Create or update an enum type with named members")]
-    async fn enum_upsert(&self, Parameters(EnumUpsertReq { name, members, session }): Parameters<EnumUpsertReq>) -> String {
+    #[tool(description = "Create or update an enum type with named members, optionally marked as a bitmask enum")]
+    async fn enum_upsert(&self, Parameters(EnumUpsertReq { name, members, bitfield, session }): Parameters<EnumUpsertReq>) -> String {
         let members_val: serde_json::Value = serde_json::from_str(&members).unwrap_or(serde_json::json!([]));
-        route(&self.coordinator, session, "enum_upsert",
-            serde_json::json!({"name": name, "members": members_val})).await
+        let mut p = serde_json::json!({"name": name, "members": members_val});
+        if let Some(b) = bitfield { p["bitfield"] = b.into(); }
+        route(&self.coordinator, session, "enum_upsert", p).await
     }
 
     #[tool(description = "Read struct fields from memory at an address. Bitfields carry their own value with its bit offset and width; fields with no stored bytes are marked rather than reported as zero.")]
@@ -1278,10 +1680,11 @@ impl IdaMcpServer {
     }
 
     #[tool(description = "Batch apply types to multiple addresses")]
-    async fn type_apply_batch(&self, Parameters(TypeApplyBatchReq { items, session }): Parameters<TypeApplyBatchReq>) -> String {
+    async fn type_apply_batch(&self, Parameters(TypeApplyBatchReq { items, quoted_names, session }): Parameters<TypeApplyBatchReq>) -> String {
         let items_val: serde_json::Value = serde_json::from_str(&items).unwrap_or(serde_json::json!([]));
-        route(&self.coordinator, session, "type_apply_batch",
-            serde_json::json!({"items": items_val})).await
+        let mut p = serde_json::json!({"items": items_val});
+        if let Some(q) = quoted_names { p["quoted_names"] = q.into(); }
+        route(&self.coordinator, session, "type_apply_batch", p).await
     }
 
     #[tool(description = "Rename or retype a local variable in a function (via Hex-Rays)")]
@@ -1381,17 +1784,19 @@ impl IdaMcpServer {
     // ---- Microcode ----
 
     #[tool(description = "Dump the decompiler's microcode for a function, block by block. Microcode is the IR the pseudocode is built from and exposes call arguments, register liveness and optimization steps that the printed C hides. Use an earlier maturity to see the unoptimized form.")]
-    async fn microcode(&self, Parameters(MicrocodeReq { ea, maturity, limit, session }): Parameters<MicrocodeReq>) -> String {
+    async fn microcode(&self, Parameters(MicrocodeReq { ea, maturity, limit, timeout_ms, session }): Parameters<MicrocodeReq>) -> String {
         let mut p = serde_json::json!({"ea": ea});
         if let Some(m) = maturity { p["maturity"] = m.into(); }
         if let Some(l) = limit { p["limit"] = l.into(); }
+        if let Some(t) = timeout_ms { p["timeout_ms"] = t.into(); }
         route(&self.coordinator, session, "microcode", p).await
     }
 
     #[tool(description = "Microcode shape only — block and instruction counts at a given maturity, without the listing. Cheap enough to run across many functions.")]
-    async fn microcode_stats(&self, Parameters(MicrocodeReq { ea, maturity, limit: _, session }): Parameters<MicrocodeReq>) -> String {
+    async fn microcode_stats(&self, Parameters(MicrocodeReq { ea, maturity, limit: _, timeout_ms, session }): Parameters<MicrocodeReq>) -> String {
         let mut p = serde_json::json!({"ea": ea});
         if let Some(m) = maturity { p["maturity"] = m.into(); }
+        if let Some(t) = timeout_ms { p["timeout_ms"] = t.into(); }
         route(&self.coordinator, session, "microcode_stats", p).await
     }
 
@@ -1402,7 +1807,7 @@ impl IdaMcpServer {
 
     // ---- Strings ----
 
-    #[tool(description = "List strings with address, length, encoding and text. Includes strings the decompiler recovered, which carry no bytes at their address and are marked from_decompiler.")]
+    #[tool(description = "List strings with address, length, encoding and text. Includes synthetic strings (decompiler, Swift, custom providers), which carry no raw bytes at their address.")]
     async fn strings(&self, Parameters(StringsReq { limit, offset, min_length, filter, session }): Parameters<StringsReq>) -> String {
         let mut p = serde_json::json!({});
         if let Some(l) = limit { p["limit"] = l.into(); }
@@ -1417,6 +1822,18 @@ impl IdaMcpServer {
         let mut p = serde_json::json!({});
         if let Some(l) = limit { p["limit"] = l.into(); }
         route(&self.coordinator, session, "strings_decompiled", p).await
+    }
+
+    #[tool(description = "Query IDA 9.5's synthetic string store across all providers (decompiler, Swift, custom), by address, instruction relation, range, or whole string list.")]
+    async fn strings_synthetic(&self, Parameters(StringsSyntheticReq { ea, related, start, end, provider, limit, session }): Parameters<StringsSyntheticReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = ea { p["ea"] = v.into(); }
+        if let Some(v) = related { p["related"] = v.into(); }
+        if let Some(v) = start { p["start"] = v.into(); }
+        if let Some(v) = end { p["end"] = v.into(); }
+        if let Some(v) = provider { p["provider"] = v.into(); }
+        if let Some(v) = limit { p["limit"] = v.into(); }
+        route(&self.coordinator, session, "strings_synthetic", p).await
     }
 
     #[tool(description = "Rebuild the string list. Needed after patching bytes or defining new data, so newly created literals appear.")]
@@ -1613,6 +2030,171 @@ impl IdaMcpServer {
         route(&self.coordinator, session, "redo", serde_json::json!({})).await
     }
 
+    // ---- Class model (IDA 9.5) ----
+
+    #[tool(description = "List classes/structs/interfaces/enums exposed by Hex-Rays' IDA 9.5 class model (e.g. Dalvik/Java, Swift, Go, Rust). Returns supported=false when no class model applies.")]
+    async fn class_list(&self, Parameters(ClassListReq { filter, ea, toplevel_only, include_hidden, limit, session }): Parameters<ClassListReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = filter { p["filter"] = v.into(); }
+        if let Some(v) = ea { p["ea"] = v.into(); }
+        if let Some(v) = toplevel_only { p["toplevel_only"] = v.into(); }
+        if let Some(v) = include_hidden { p["include_hidden"] = v.into(); }
+        if let Some(v) = limit { p["limit"] = v.into(); }
+        route(&self.coordinator, session, "class_list", p).await
+    }
+
+    #[tool(description = "Inspect one class in full: supertypes, interfaces, attributes, nested types, fields, and methods.")]
+    async fn class_info(&self, Parameters(ClassInfoReq { name, ea, no_text, session }): Parameters<ClassInfoReq>) -> String {
+        let mut p = serde_json::json!({"name": name});
+        if let Some(v) = ea { p["ea"] = v.into(); }
+        if let Some(v) = no_text { p["no_text"] = v.into(); }
+        route(&self.coordinator, session, "class_info", p).await
+    }
+
+    #[tool(description = "Render a class exactly as Hex-Rays' class view displays it (headers, fields, decompiled methods, nested types).")]
+    async fn class_render(&self, Parameters(ClassRenderReq { name, ea, no_bodies, no_nested, no_attrs, session }): Parameters<ClassRenderReq>) -> String {
+        let mut p = serde_json::json!({"name": name});
+        if let Some(v) = ea { p["ea"] = v.into(); }
+        if let Some(v) = no_bodies { p["no_bodies"] = v.into(); }
+        if let Some(v) = no_nested { p["no_nested"] = v.into(); }
+        if let Some(v) = no_attrs { p["no_attrs"] = v.into(); }
+        route(&self.coordinator, session, "class_render", p).await
+    }
+
+    #[tool(description = "Render one class member (field declaration or method with decompiled body) by its entity address.")]
+    async fn class_render_member(&self, Parameters(ClassRenderMemberReq { ea, no_bodies, no_nested, no_attrs, session }): Parameters<ClassRenderMemberReq>) -> String {
+        let mut p = serde_json::json!({"ea": ea});
+        if let Some(v) = no_bodies { p["no_bodies"] = v.into(); }
+        if let Some(v) = no_nested { p["no_nested"] = v.into(); }
+        if let Some(v) = no_attrs { p["no_attrs"] = v.into(); }
+        route(&self.coordinator, session, "class_render_member", p).await
+    }
+
+    // ---- Apple KernelCache (IDA 9.5) ----
+
+    #[tool(description = "Report whether this database is an Apple kernelcache (KernelCollection) and summarize collections, regions, symbols, and linked KCs. Returns is_kernelcache=false otherwise.")]
+    async fn kc_status(&self, Parameters(SessionReq { session }): Parameters<SessionReq>) -> String {
+        route(&self.coordinator, session, "kc_status", serde_json::json!({})).await
+    }
+
+    #[tool(description = "List KEXTs in an Apple kernelcache, optionally filtered by collection, bundle id substring, or loaded status.")]
+    async fn kc_kexts(&self, Parameters(KcKextsReq { kc, filter, loaded_only, limit, session }): Parameters<KcKextsReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = kc { p["kc"] = v.into(); }
+        if let Some(v) = filter { p["filter"] = v.into(); }
+        if let Some(v) = loaded_only { p["loaded_only"] = v.into(); }
+        if let Some(v) = limit { p["limit"] = v.into(); }
+        route(&self.coordinator, session, "kc_kexts", p).await
+    }
+
+    #[tool(description = "Locate which kernelcache collection, region, and owning KEXT an address belongs to.")]
+    async fn kc_locate(&self, Parameters(EaReq { ea, session }): Parameters<EaReq>) -> String {
+        route(&self.coordinator, session, "kc_locate", serde_json::json!({"ea": ea})).await
+    }
+
+    #[tool(description = "Get __PRELINK_INFO metadata, dependencies, IOKit classes, and regions for a KEXT by bundle id.")]
+    async fn kc_kext_info(&self, Parameters(KcKextInfoReq { name, session }): Parameters<KcKextInfoReq>) -> String {
+        route(&self.coordinator, session, "kc_kext_info", serde_json::json!({"name": name})).await
+    }
+
+    #[tool(description = "Search symbols or strings across KEXTs in an Apple kernelcache (including unmapped KEXTs).")]
+    async fn kc_find(&self, Parameters(KcFindReq { query, kind, loaded_only, case_insensitive, scope_linked, all_sections, limit, session }): Parameters<KcFindReq>) -> String {
+        let mut p = serde_json::json!({"query": query});
+        if let Some(v) = kind { p["kind"] = v.into(); }
+        if let Some(v) = loaded_only { p["loaded_only"] = v.into(); }
+        if let Some(v) = case_insensitive { p["case_insensitive"] = v.into(); }
+        if let Some(v) = scope_linked { p["scope_linked"] = v.into(); }
+        if let Some(v) = all_sections { p["all_sections"] = v.into(); }
+        if let Some(v) = limit { p["limit"] = v.into(); }
+        route(&self.coordinator, session, "kc_find", p).await
+    }
+
+    #[tool(description = "Query kalloc_type descriptors in mapped kernelcache images, by address or allocated type name.")]
+    async fn kc_kalloc_views(&self, Parameters(KcKallocViewsReq { ea, type_name, limit, session }): Parameters<KcKallocViewsReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = ea { p["ea"] = v.into(); }
+        if let Some(v) = type_name { p["type_name"] = v.into(); }
+        if let Some(v) = limit { p["limit"] = v.into(); }
+        route(&self.coordinator, session, "kc_kalloc_views", p).await
+    }
+
+    // ---- UEFI analysis (IDA 9.5) ----
+
+    #[tool(description = "Report whether this database is a UEFI module or firmware image and whether IDA's UEFI analysis has run. Returns is_uefi=false otherwise.")]
+    async fn uefi_status(&self, Parameters(SessionReq { session }): Parameters<SessionReq>) -> String {
+        route(&self.coordinator, session, "uefi_status", serde_json::json!({})).await
+    }
+
+    #[tool(description = "List UEFI modules (PE/TE images or firmware FFS modules) with GUIDs, kinds, address ranges, and entry points.")]
+    async fn uefi_modules(&self, Parameters(UefiModulesReq { filter, limit, session }): Parameters<UefiModulesReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = filter { p["filter"] = v.into(); }
+        if let Some(v) = limit { p["limit"] = v.into(); }
+        route(&self.coordinator, session, "uefi_modules", p).await
+    }
+
+    #[tool(description = "List UEFI protocol/PPI events (install, uninstall, locate, notify) with GUIDs, names, services, and module indices.")]
+    async fn uefi_protocols(&self, Parameters(UefiProtocolsReq { kind, guid, name, module, limit, session }): Parameters<UefiProtocolsReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = kind { p["kind"] = v.into(); }
+        if let Some(v) = guid { p["guid"] = v.into(); }
+        if let Some(v) = name { p["name"] = v.into(); }
+        if let Some(v) = module { p["module"] = v.into(); }
+        if let Some(v) = limit { p["limit"] = v.into(); }
+        route(&self.coordinator, session, "uefi_protocols", p).await
+    }
+
+    #[tool(description = "List installed UEFI protocol interfaces and service tables with struct names, GUIDs, and synthesis flags.")]
+    async fn uefi_interfaces(&self, Parameters(UefiInterfacesReq { struct_name, module, limit, session }): Parameters<UefiInterfacesReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = struct_name { p["struct_name"] = v.into(); }
+        if let Some(v) = module { p["module"] = v.into(); }
+        if let Some(v) = limit { p["limit"] = v.into(); }
+        route(&self.coordinator, session, "uefi_interfaces", p).await
+    }
+
+    #[tool(description = "List recorded call sites and implementing functions for a UEFI protocol structure member (by name or byte offset).")]
+    async fn uefi_member_xrefs(&self, Parameters(UefiMemberXrefsReq { struct_name, member, offset, session }): Parameters<UefiMemberXrefsReq>) -> String {
+        let mut p = serde_json::json!({"struct_name": struct_name});
+        if let Some(v) = member { p["member"] = v.into(); }
+        if let Some(v) = offset { p["offset"] = v.into(); }
+        route(&self.coordinator, session, "uefi_member_xrefs", p).await
+    }
+
+    #[tool(description = "Look up a UEFI GUID by registry text, database name, or address in memory.")]
+    async fn uefi_guid(&self, Parameters(UefiGuidReq { guid, name, ea, session }): Parameters<UefiGuidReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = guid { p["guid"] = v.into(); }
+        if let Some(v) = name { p["name"] = v.into(); }
+        if let Some(v) = ea { p["ea"] = v.into(); }
+        route(&self.coordinator, session, "uefi_guid", p).await
+    }
+
+    // ---- Licensing & export (IDA 9.5) ----
+
+    #[tool(description = "Inspect the active IDA 9.5 license (read-only): validity, product, edition, add-ons, features, decompiler availability, and IDA/SDK versions.")]
+    async fn license_info(&self, Parameters(SessionReq { session }): Parameters<SessionReq>) -> String {
+        route(&self.coordinator, session, "license_info", serde_json::json!({})).await
+    }
+
+    #[tool(description = "Export disassembly, pseudocode, items, or local types via IDA 9.5's headless export_listing API as plain text, tagged text, inline-styled HTML, class-based HTML (with optional links), or a full HTML file.")]
+    async fn export_listing(&self, Parameters(ExportListingReq { kind, format, links, expand, ea, start, end, addresses, name, ordinal, title, output_path, session }): Parameters<ExportListingReq>) -> String {
+        let mut p = serde_json::json!({});
+        if let Some(v) = kind { p["kind"] = v.into(); }
+        if let Some(v) = format { p["format"] = v.into(); }
+        if let Some(v) = links { p["links"] = v.into(); }
+        if let Some(v) = expand { p["expand"] = v.into(); }
+        if let Some(v) = ea { p["ea"] = v.into(); }
+        if let Some(v) = start { p["start"] = v.into(); }
+        if let Some(v) = end { p["end"] = v.into(); }
+        if let Some(v) = addresses { p["addresses"] = serde_json::json!(v); }
+        if let Some(v) = name { p["name"] = v.into(); }
+        if let Some(v) = ordinal { p["ordinal"] = v.into(); }
+        if let Some(v) = title { p["title"] = v.into(); }
+        if let Some(v) = output_path { p["output_path"] = v.into(); }
+        route(&self.coordinator, session, "export_listing", p).await
+    }
+
     // ---- Analysis lifecycle ----
 
     #[tool(description = "Check auto-analysis status (non-blocking). Returns whether analysis is done, current queue state, function/segment counts. Use after opening a raw binary to poll progress.")]
@@ -1640,9 +2222,6 @@ impl IdaMcpServer {
     }
 }
 
-// rmcp generates an async trait method with no await; its signature belongs to
-// the macro, not this implementation. Keep the exception scoped to that impl.
-#[allow(clippy::unused_async_trait_impl)]
 #[tool_handler]
 impl ServerHandler for IdaMcpServer {
     fn get_info(&self) -> ServerInfo {
@@ -1655,7 +2234,7 @@ impl ServerHandler for IdaMcpServer {
             ))
             .with_protocol_version(ProtocolVersion::V_2026_07_28)
             .with_instructions(
-                "Multi-instance IDA Pro MCP server. Open .i64/.idb databases or raw binaries with open_file, \
+                "Multi-instance IDA Pro 9.5 MCP server. Open .i64/.idb databases or raw binaries with open_file, \
                  then use analysis tools (decompile, disasm, xrefs, types, etc.) to query them. \
                  Address arguments (ea/target) accept either a hex address or a function/symbol name. \
                  .i64/.idb databases load instantly; a raw binary is analyzed SYNCHRONOUSLY, so open_file \

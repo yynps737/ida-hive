@@ -26,10 +26,88 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from platform_support import default_server, process_pids
+
 ROOT = Path(__file__).resolve().parent.parent
-SERVER = ROOT / "target" / "release" / "ida-hive"
+SERVER = default_server()
 MOCK_WORKER = ROOT / "tests" / "mock_worker.py"
 README = ROOT / "README.md"
+_WORKER_EXE_CACHE = None
+_WORKER_EXE_TMP = None
+
+
+def _mock_worker_exe():
+    """Return an executable path the coordinator can spawn directly.
+
+    On POSIX the Python script runs via its shebang. On Windows CreateProcess
+    cannot launch a .py directly; compile a tiny Job-Object trampoline if MSVC
+    cl.exe is available so killing the worker kills Python atomically.
+    """
+    global _WORKER_EXE_CACHE, _WORKER_EXE_TMP
+    if os.name != "nt":
+        return str(MOCK_WORKER)
+    if _WORKER_EXE_CACHE is not None:
+        return _WORKER_EXE_CACHE
+
+    import shutil
+    _WORKER_EXE_TMP = tempfile.TemporaryDirectory(prefix="ida-hive-mock-")
+    tdir = Path(_WORKER_EXE_TMP.name)
+    cl = shutil.which("cl")
+    if cl:
+        c_src = tdir / "mock_trampoline.c"
+        exe = tdir / "mock_worker.exe"
+        py_exe = sys.executable.replace("\\", "\\\\")
+        script = str(MOCK_WORKER).replace("\\", "\\\\")
+        c_src.write_text(
+            '#define WIN32_LEAN_AND_MEAN\n'
+            '#include <windows.h>\n'
+            '#include <stdio.h>\n'
+            '#include <wchar.h>\n'
+            'static void append_quoted(wchar_t *dst, size_t cap, const wchar_t *s) {\n'
+            '  size_t len = wcslen(dst);\n'
+            '  if (len > 0 && len + 1 < cap) { dst[len++] = L\' \'; dst[len] = 0; }\n'
+            '  wcscat_s(dst, cap, L"\\"");\n'
+            '  wcscat_s(dst, cap, s);\n'
+            '  wcscat_s(dst, cap, L"\\"");\n'
+            '}\n'
+            'int wmain(int argc, wchar_t **argv) {\n'
+            '  HANDLE job = CreateJobObjectW(NULL, NULL);\n'
+            '  JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {0};\n'
+            '  jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;\n'
+            '  SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));\n'
+            '  wchar_t cmd[8192] = {0};\n'
+            f'  append_quoted(cmd, 8192, L"{py_exe}");\n'
+            '  wcscat_s(cmd, 8192, L" -u");\n'
+            f'  append_quoted(cmd, 8192, L"{script}");\n'
+            '  for (int i = 1; i < argc; i++) append_quoted(cmd, 8192, argv[i]);\n'
+            '  STARTUPINFOW si = { sizeof(si) };\n'
+            '  si.dwFlags = STARTF_USESTDHANDLES;\n'
+            '  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);\n'
+            '  si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);\n'
+            '  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);\n'
+            '  PROCESS_INFORMATION pi = {0};\n'
+            '  if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 2;\n'
+            '  AssignProcessToJobObject(job, pi.hProcess);\n'
+            '  WaitForSingleObject(pi.hProcess, INFINITE);\n'
+            '  DWORD code = 0;\n'
+            '  GetExitCodeProcess(pi.hProcess, &code);\n'
+            '  CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job);\n'
+            '  return (int)code;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [cl, "/nologo", "/O1", str(c_src), f"/Fe:{exe}", f"/Fo:{tdir / 't.obj'}"],
+            capture_output=True, text=True,
+        )
+        if res.returncode == 0 and exe.is_file():
+            _WORKER_EXE_CACHE = str(exe)
+            return _WORKER_EXE_CACHE
+
+    cmd_path = tdir / "mock_worker.cmd"
+    cmd_path.write_text(f'@echo off\r\n"{sys.executable}" -u "{MOCK_WORKER}" %*\r\n', encoding="utf-8")
+    _WORKER_EXE_CACHE = str(cmd_path)
+    return _WORKER_EXE_CACHE
 
 
 # ---- Minimal MCP stdio client (concurrent: responses are matched by request id) ----
@@ -41,7 +119,7 @@ class McpError(RuntimeError):
 class McpClient:
     def __init__(self, **env_overrides):
         env = os.environ.copy()
-        env["IDA_MCP_WORKER_EXE"] = str(MOCK_WORKER)
+        env["IDA_MCP_WORKER_EXE"] = _mock_worker_exe()
         env.setdefault("RUST_LOG", "warn")
         for k, v in env_overrides.items():
             env[k] = str(v)
@@ -400,14 +478,16 @@ def test_path_dedup_across_spellings():
         sub = Path(td) / "sub"
         sub.mkdir()
         link = sub / "link.bin"
-        link.symlink_to(binary)
-
         spellings = [
             str(binary),
             str(Path(td) / "." / "dedup.bin"),
             str(sub / ".." / "dedup.bin"),
-            str(link),
         ]
+        try:
+            link.symlink_to(binary)
+            spellings.append(str(link))
+        except OSError:
+            pass  # Unprivileged Windows may disallow symlink creation.
         slot_ids = set()
         for i, spelling in enumerate(spellings):
             opened = c.call("open_file", path=spelling, session=f"s{i}")
@@ -509,6 +589,8 @@ def test_sigterm_removes_worker_db_dirs():
     open session — gigabytes of it for a real binary, on a /tmp that is a RAM disk on
     most systems.
     """
+    if os.name == "nt":
+        return  # Windows has no POSIX SIGTERM handler for graceful Drop cleanup.
     with tempfile.TemporaryDirectory() as td:
         one = make_bin(td, "sigterm1.bin")
         two = make_bin(td, "sigterm2.bin")
@@ -980,7 +1062,7 @@ def test_external_sigkill_is_recovered():
 
         pids = mock_worker_pids()
         check(pids, "no worker process found to kill")
-        os.kill(pids[0], signal.SIGKILL)
+        os.kill(pids[0], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
 
         # The coordinator learns of the death through the closed stdout, not a poll.
         check(wait_until(lambda: err_of(c.call("get_info", session="s1")) is not None, timeout=10),
@@ -1008,7 +1090,7 @@ def test_repeated_external_kills_do_not_exhaust_capacity():
                   f"open {i} failed — capacity leaked after {i} crashes: {opened}")
             pids = mock_worker_pids()
             check(pids, f"round {i}: no worker to kill")
-            os.kill(pids[-1], signal.SIGKILL)
+            os.kill(pids[-1], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
             wait_until(lambda: err_of(c.call("get_info", session=f"a{i}")) is not None, timeout=10)
 
 
@@ -1296,7 +1378,7 @@ def main():
 
     if not SERVER.exists():
         raise SystemExit(f"server binary not found: {SERVER}\nRun: cargo build --release")
-    if not os.access(MOCK_WORKER, os.X_OK):
+    if os.name != "nt" and not os.access(MOCK_WORKER, os.X_OK):
         os.chmod(MOCK_WORKER, 0o755)
 
     selected = [t for t in TESTS if not args.filter or args.filter in t.__name__]

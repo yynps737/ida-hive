@@ -9,6 +9,7 @@
 #include <xref.hpp>
 #include <gdl.hpp>
 #include <lines.hpp>
+#include <range.hpp>
 
 #include "ida_hive/commands.hpp"
 #include "ida_hive/util.hpp"
@@ -23,10 +24,10 @@ namespace {
 
 json cmd_basic_blocks(const json &params)
 {
-    func_t &f = require_func(params);
+    const func_entry_info_t fei = require_func(params, "ea", GFI_NAME);
 
-    qflow_chart_t fc;
-    fc.create("", &f, BADADDR, BADADDR, FC_NOEXT);
+    qflow_chart_ea_t fc;
+    fc.create("", fei.start_ea, BADADDR, BADADDR, FC_NOEXT);
 
     json blocks = json::array();
     for (int i = 0; i < fc.size(); i++)
@@ -50,12 +51,9 @@ json cmd_basic_blocks(const json &params)
         });
     }
 
-    qstring func_name;
-    get_func_name(&func_name, f.start_ea);
-
     return {
-        {"ea",     ea_hex(f.start_ea)},
-        {"name",   func_name.c_str()},
+        {"ea",     ea_hex(fei.start_ea)},
+        {"name",   fei.get_name()},
         {"blocks", blocks},
         {"count",  fc.size()},
     };
@@ -77,8 +75,8 @@ json cmd_callgraph(const json &params)
     for (auto& r : roots)
     {
         ea_t ea = parse_ea(r);
-        func_t* f = get_func(ea);
-        if (f) q.push({f->start_ea, 0});
+        ea_t start = get_func_start(ea);
+        if (start != BADADDR) q.push({start, 0});
     }
 
     while (!q.empty() && nodes.size() < 200)
@@ -89,27 +87,24 @@ json cmd_callgraph(const json &params)
         if (visited.count(ea)) continue;
         visited.insert(ea);
 
-        func_t* f = get_func(ea);
-        if (!f) continue;
-
-        qstring name;
-        get_func_name(&name, f->start_ea);
+        func_entry_info_t fei;
+        if (!get_func_entry_info(&fei, ea, GFI_NAME)) continue;
 
         nodes.push_back({
-            {"ea",    ea_hex(f->start_ea)},
-            {"name",  name.c_str()},
+            {"ea",    ea_hex(fei.start_ea)},
+            {"name",  fei.get_name()},
             {"depth", depth},
         });
 
         if (depth >= max_depth) continue;
 
         std::set<ea_t> seen;
-        for (const call_edge_t &e : collect_callees(f->start_ea, f->end_ea))
+        for (const call_edge_t &e : collect_callees(fei.start_ea))
         {
             if (!seen.insert(e.callee_ea).second)
                 continue;
             edges.push_back({
-                {"from", ea_hex(f->start_ea)},
+                {"from", ea_hex(fei.start_ea)},
                 {"to",   ea_hex(e.callee_ea)},
             });
             if (!visited.count(e.callee_ea))
@@ -125,50 +120,54 @@ json cmd_insn_query(const json &params)
     std::string mnemonic = params.value("mnemonic", std::string{});
     size_t limit = opt_limit(params, 50);
 
-    ea_t start, end;
+    rangeset_t ranges;
     if (params.contains("ea"))
     {
         ea_t ea = parse_ea(params["ea"]);
-        func_t* f = get_func(ea);
-        if (!f) throw std::runtime_error("No function at address");
-        start = f->start_ea;
-        end = f->end_ea;
+        ea_t start = get_func_start(ea);
+        if (start == BADADDR || get_func_ranges_ea(&ranges, start) == BADADDR)
+            throw std::runtime_error("No function at address");
     }
     else
     {
-        start = inf_get_min_ea();
-        end = inf_get_max_ea();
+        ranges.add(inf_get_min_ea(), inf_get_max_ea());
     }
 
     json results = json::array();
-    ea_t curr = start;
     insn_t insn;
 
-    while (curr < end && curr != BADADDR && results.size() < limit)
+    for (const range_t &r : ranges)
     {
-        int len = decode_insn(&insn, curr);
-        if (len <= 0) { curr = next_head(curr, end); continue; }
+        if (results.size() >= limit)
+            break;
 
-        qstring mnem;
-        print_insn_mnem(&mnem, curr);
-
-        bool match = mnemonic.empty() ||
-                     std::string(mnem.c_str()).find(mnemonic) != std::string::npos;
-
-        if (match)
+        ea_t curr = r.start_ea;
+        while (curr < r.end_ea && curr != BADADDR && results.size() < limit)
         {
-            qstring disasm_line;
-            generate_disasm_line(&disasm_line, curr, GENDSM_REMOVE_TAGS);
+            int len = decode_insn(&insn, curr);
+            if (len <= 0) { curr = next_head(curr, r.end_ea); continue; }
 
-            results.push_back({
-                {"ea",       ea_hex(curr)},
-                {"mnemonic", mnem.c_str()},
-                {"text",     disasm_line.c_str()},
-                {"size",     len},
-            });
+            qstring mnem;
+            print_insn_mnem(&mnem, curr);
+
+            bool match = mnemonic.empty() ||
+                         std::string(mnem.c_str()).find(mnemonic) != std::string::npos;
+
+            if (match)
+            {
+                qstring disasm_line;
+                generate_disasm_line(&disasm_line, curr, GENDSM_REMOVE_TAGS);
+
+                results.push_back({
+                    {"ea",       ea_hex(curr)},
+                    {"mnemonic", mnem.c_str()},
+                    {"text",     disasm_line.c_str()},
+                    {"size",     len},
+                });
+            }
+
+            curr += len;
         }
-
-        curr += len;
     }
 
     return {{"instructions", results}, {"count", results.size()}};
@@ -176,31 +175,22 @@ json cmd_insn_query(const json &params)
 
 json cmd_func_profile(const json &params)
 {
-    func_t &f = require_func(params);
+    const func_entry_info_t fei = require_func(params, "ea", GFI_NAME);
 
-    qstring name;
-    get_func_name(&name, f.start_ea);
-    size_t fsize = (size_t)(f.end_ea - f.start_ea);
-
-    int caller_count = 0;
-    xrefblk_t xb;
-    for (bool ok = xb.first_to(f.start_ea, XREF_ALL); ok; ok = xb.next_to())
-        if (xb.iscode) caller_count++;
+    int caller_count = count_callers(fei.start_ea);
 
     json callees = json::array();
-    json strings = json::array();
-    std::set<ea_t> seen_callees;
-
-    for (const call_edge_t &e : collect_callees(f.start_ea, f.end_ea))
+    for (const call_edge_t &e : collect_callees(fei.start_ea))
         callees.push_back({{"ea", ea_hex(e.callee_ea)}, {"name", func_name_of(e.callee_ea)}});
 
-    for (const string_ref_t &s : collect_string_refs(f.start_ea, f.end_ea, 20))
+    json strings = json::array();
+    for (const string_ref_t &s : collect_string_refs(fei.start_ea, 20))
         strings.push_back({{"ea", ea_hex(s.ea)}, {"string", s.text}});
 
     return {
-        {"ea",       ea_hex(f.start_ea)},
-        {"name",     name.c_str()},
-        {"size",     fsize},
+        {"ea",       ea_hex(fei.start_ea)},
+        {"name",     fei.get_name()},
+        {"size",     (size_t)fei.size()},
         {"callers",  caller_count},
         {"callees",  callees},
         {"strings",  strings},

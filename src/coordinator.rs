@@ -221,6 +221,14 @@ impl Coordinator {
                     .unsigned_abs();
                 Duration::from_secs(max_sec + 10)
             }
+            "decompile" | "decompile_recursive" | "analyze_batch" | "microcode" | "microcode_stats" => {
+                // Honor per-request Hex-Rays decompiler timeouts with 30s headroom,
+                // keeping at least the standard 5-minute floor and 3610s ceiling.
+                let secs = params.get("timeout_ms")
+                    .and_then(serde_json::Value::as_i64)
+                    .map_or(300, |ms| ms.clamp(0, 3_600_000).unsigned_abs() / 1000 + 30);
+                Duration::from_secs(secs.clamp(300, 3610))
+            }
             // Only bounds stuck-but-alive workers; a dead one surfaces at once via
             // stdout close.
             _ => Duration::from_mins(5),

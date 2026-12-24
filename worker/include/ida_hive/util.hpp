@@ -8,21 +8,26 @@
 #include <name.hpp>
 #include <entry.hpp>
 #include <bytes.hpp>
+#include <idalib.hpp>
+#include <nalt.hpp>
+#include <strlist.hpp>
 
 #include <string>
 #include <stdexcept>
 #include <nlohmann/json.hpp>
+
+static_assert(IDA_SDK_VERSION >= 950, "ida-hive 2.0 requires IDA SDK 9.5 or newer");
 
 using json = nlohmann::json;
 
 
 namespace ida_hive {
 // The launch path, and the default save target. The live database is usually a
-// private copy in a temp dir, not the path the caller gave. Defined in worker.cpp.
+// private copy in a temp dir, not the path the caller gave. Defined in main.cpp.
 extern std::string g_original_input;
 
 // This worker's private database directory, empty for in-place manual runs.
-// Defined in worker.cpp.
+// Defined in main.cpp.
 extern std::string g_db_dir;
 
 // Selects database over raw-binary handling. The comparison is case-insensitive so
@@ -33,6 +38,50 @@ inline bool has_db_extension(const std::string& p)
     std::string e = p.substr(p.size() - 4);
     for (char& c : e) if (c >= 'A' && c <= 'Z') c += 32;
     return e == ".i64" || e == ".idb";
+}
+
+inline bool has_idb_extension(const std::string& p)
+{
+    if (p.size() < 4) return false;
+    std::string e = p.substr(p.size() - 4);
+    for (char& c : e) if (c >= 'A' && c <= 'Z') c += 32;
+    return e == ".idb";
+}
+
+inline std::string ida_library_version_str()
+{
+    int maj = 0, min = 0, bld = 0;
+    if (!get_library_version(maj, min, bld))
+        return std::string();
+    char buf[64];
+    qsnprintf(buf, sizeof(buf), "%d.%d.%d", maj, min, bld);
+    return buf;
+}
+
+inline std::string synth_provider_label(uchar provider_id)
+{
+    if (provider_id == SYNTHSTR_PROVIDER_DECOMPILER)
+        return "decompiler";
+    if (provider_id == SYNTHSTR_PROVIDER_SWIFT)
+        return "swift";
+    const char* name = synth_string_provider_name(provider_id);
+    if (name != nullptr && *name != '\0')
+        return name;
+    return "custom_" + std::to_string((int)provider_id);
+}
+
+inline bool is_synthetic_strlist_entry(const string_info_ex_t& si)
+{
+    return is_synth_strtype(si.type) && !si.synthetic_string.empty();
+}
+
+inline qstring strlist_entry_text(const string_info_ex_t& si)
+{
+    if (is_synthetic_strlist_entry(si))
+        return si.synthetic_string;
+    qstring raw;
+    get_strlit_contents(&raw, si.ea, si.length, si.type);
+    return raw;
 }
 
 inline std::string ea_hex(ea_t ea)

@@ -1,6 +1,6 @@
 [package]
 name = "ida-hive"
-version = "1.0.4"
+version = "2.0.0"
 edition = "2021"
 description = "Native multi-instance IDA Pro MCP server — Rust coordinator + C++ idalib workers"
 
@@ -44,7 +44,7 @@ significant_drop_tightening = "allow"
 option_if_let_else = "allow"
 # Wants `let ... else` for fallible binds that already return a descriptive error.
 manual_let_else = "allow"
-# tools.rs is one impl block of 93 tool wrappers; splitting it would scatter the
+# tools.rs is one impl block of 123 tool wrappers; splitting it would scatter the
 # MCP surface across files for no benefit.
 too_many_lines = "allow"
 # The `continue` marks a deliberately skipped message class and is clearer than

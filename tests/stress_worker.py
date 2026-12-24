@@ -31,12 +31,15 @@ ROOT = Path(__file__).resolve().parents[1]
 # Destructive or flow-control commands are exercised, but not with arguments that
 # would end the session or rewrite the input file underneath the rest of the run.
 SKIP_ENTIRELY = {"shutdown"}
-NO_MUTATE = {"save_idb", "patch_bytes", "put_int", "apply_signature"}
+NO_MUTATE = {"save_idb", "patch_bytes", "put_int", "apply_signature", "export_listing"}
 
 # wait_analysis blocks for max_seconds, defaulting to 300. The worker is
 # single-threaded, so leaving that unbounded would stall every later request behind
 # one call. The bound is forced down rather than the command skipped.
-BOUNDED = {"wait_analysis": {"max_seconds": 1}}
+BOUNDED = {
+    "wait_analysis": {"max_seconds": 1},
+    "decompile_recursive": {"max_funcs": 2, "max_depth": 1, "timeout_ms": 5000},
+}
 
 
 def discover_commands():
@@ -105,10 +108,11 @@ class Worker:
 
     def __init__(self, worker, target, db_dir, ida_path):
         env = runtime_env(ida_path)
+        popen_kwargs = {"preexec_fn": die_with_parent} if os.name != "nt" else {}
         self.proc = subprocess.Popen(
             [str(worker), str(target), str(db_dir)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=env, text=True, bufsize=1, encoding="utf-8", errors="replace", preexec_fn=die_with_parent,
+            env=env, text=True, bufsize=1, encoding="utf-8", errors="replace", **popen_kwargs,
         )
         self.next_id = 1
         self._await_ready()
@@ -247,9 +251,21 @@ def _run(worker_path, target, ida_path, tmp, failures, commands):
         failures.append(f"ping failed after protocol abuse: {exc}")
 
     # 3. Sustained load on one worker, checking replies stay matched to requests.
+    # Send from a separate thread so responses filling the OS pipe buffer (4–64 KB
+    # on Windows) cannot deadlock a single-threaded write-then-read test harness.
+    import threading
     burst = 400
-    for i in range(burst):
-        w.send_raw(json.dumps({"id": 20000 + i, "method": "get_info", "params": {}}) + "\n")
+    send_error = []
+
+    def _blast():
+        try:
+            for i in range(burst):
+                w.send_raw(json.dumps({"id": 20000 + i, "method": "get_info", "params": {}}) + "\n")
+        except Exception as exc:
+            send_error.append(exc)
+
+    sender = threading.Thread(target=_blast, daemon=True)
+    sender.start()
     seen = set()
     deadline = time.time() + 120
     while len(seen) < burst and time.time() < deadline:
@@ -264,6 +280,9 @@ def _run(worker_path, target, ida_path, tmp, failures, commands):
             if rid in seen:
                 failures.append(f"duplicate reply for id={rid}")
             seen.add(rid)
+    sender.join(timeout=5)
+    if send_error:
+        failures.append(f"pipelined burst sender failed: {send_error[0]}")
     if len(seen) != burst:
         failures.append(f"pipelined burst: got {len(seen)}/{burst} replies")
     else:

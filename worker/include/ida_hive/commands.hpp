@@ -28,5 +28,10 @@ void register_indexer_commands(CommandDispatcher &dispatcher);
 void register_signature_commands(CommandDispatcher &dispatcher);
 void register_offset_commands(CommandDispatcher &dispatcher);
 void register_database_commands(CommandDispatcher &dispatcher);
+void register_class_commands(CommandDispatcher &dispatcher);
+void register_kcu_commands(CommandDispatcher &dispatcher);
+void register_uefi_commands(CommandDispatcher &dispatcher);
+void register_license_commands(CommandDispatcher &dispatcher);
+void register_export_commands(CommandDispatcher &dispatcher);
 
 }  // namespace ida_hive

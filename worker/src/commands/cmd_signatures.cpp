@@ -24,20 +24,26 @@ struct func_flag_name_t
 
 // The flags that say something about a function's origin or shape.
 const func_flag_name_t kFuncFlags[] = {
-    { FUNC_NORET,     "noret"     },
-    { FUNC_FAR,       "far"       },
-    { FUNC_LIB,       "library"   },
-    { FUNC_STATICDEF, "static"    },
-    { FUNC_FRAME,     "frame"     },
-    { FUNC_USERFAR,   "userfar"   },
-    { FUNC_HIDDEN,    "hidden"    },
-    { FUNC_THUNK,     "thunk"     },
-    { FUNC_BOTTOMBP,  "bottombp"  },
+    { FUNC_NORET,         "noret"         },
+    { FUNC_FAR,           "far"           },
+    { FUNC_LIB,           "library"       },
+    { FUNC_STATICDEF,     "static"        },
+    { FUNC_FRAME,         "frame"         },
+    { FUNC_USERFAR,       "userfar"       },
+    { FUNC_HIDDEN,        "hidden"        },
+    { FUNC_THUNK,         "thunk"         },
+    { FUNC_BOTTOMBP,      "bottombp"      },
     { FUNC_NORET_PENDING, "noret_pending" },
-    { FUNC_SP_READY,  "sp_ready"  },
-    { FUNC_PURGED_OK, "purged_ok" },
-    { FUNC_TAIL,      "tail"      },
-    { FUNC_OUTLINE,   "outline"   },
+    { FUNC_SP_READY,      "sp_ready"      },
+    { FUNC_FUZZY_SP,      "fuzzy_sp"      },
+    { FUNC_PURGED_OK,     "purged_ok"     },
+    { FUNC_TAIL,          "tail"          },
+    { FUNC_LUMINA,        "lumina"        },
+    { FUNC_OUTLINE,       "outline"       },
+    { FUNC_REANALYZE,     "reanalyze"     },
+    { FUNC_UNWIND,        "unwind"        },
+    { FUNC_CATCH,         "catch"         },
+    { FUNC_OVERSIZED,     "oversized"     },
 };
 
 json flags_to_names(uint64 flags)
@@ -118,12 +124,13 @@ json cmd_function_origins(const json &params)
     json items = json::array();
     for (size_t i = 0; i < total; i++)
     {
-        func_t *f = getn_func(i);
-        if (f == nullptr)
+        func_entry_info_t fei;
+        if (!get_func_entry_info_by_num(&fei, i, GFI_NAME))
             continue;
 
-        const bool is_lib   = (f->flags & FUNC_LIB) != 0;
-        const bool is_thunk = (f->flags & FUNC_THUNK) != 0;
+        const uint64 flags  = fei.get_flags();
+        const bool is_lib   = fei.is_lib();
+        const bool is_thunk = fei.is_thunk();
         if (is_lib)
             lib_total++;
         if (is_thunk)
@@ -137,10 +144,10 @@ json cmd_function_origins(const json &params)
             continue;
 
         items.push_back({
-            { "ea",    ea_hex(f->start_ea) },
-            { "name",  func_name_of(f->start_ea) },
-            { "size",  (uint64)(f->end_ea - f->start_ea) },
-            { "flags", flags_to_names(f->flags) },
+            { "ea",    ea_hex(fei.start_ea) },
+            { "name",  fei.get_name() },
+            { "size",  (uint64)fei.size() },
+            { "flags", flags_to_names(flags) },
         });
     }
 
@@ -158,12 +165,13 @@ json cmd_function_origins(const json &params)
 // Reads the flags of one function, named rather than as a bit mask.
 json cmd_func_flags(const json &params)
 {
-    func_t &f = require_func(params);
+    const func_entry_info_t fei = require_func(params, "ea", GFI_NAME);
+    const uint64 flags = fei.get_flags();
     return {
-        { "ea",    ea_hex(f.start_ea) },
-        { "name",  func_name_of(f.start_ea) },
-        { "raw",   (uint64)f.flags },
-        { "flags", flags_to_names(f.flags) },
+        { "ea",    ea_hex(fei.start_ea) },
+        { "name",  fei.get_name() },
+        { "raw",   flags },
+        { "flags", flags_to_names(flags) },
     };
 }
 
@@ -171,20 +179,23 @@ json cmd_func_flags(const json &params)
 // listing, which is how a reverser prunes recognised code by hand.
 json cmd_set_func_flag(const json &params)
 {
-    func_t &f = require_func(params);
+    const func_entry_info_t fei = require_func(params);
     const std::string flag_name = require_str(params, "flag");
     const bool on = params.value("on", true);
 
     const uint64 flag = flag_from_name(flag_name);
-    if (!set_func_flag(f.start_ea, flag, on))
+    if (!set_func_flag(fei.start_ea, flag, on))
         throw std::runtime_error("failed to change flag '" + flag_name + "'");
 
-    func_t *updated = get_func(f.start_ea);
+    func_entry_info_t updated;
+    const uint64 new_flags = get_func_entry_info(&updated, fei.start_ea, 0)
+        ? updated.get_flags()
+        : 0;
     return {
-        { "ea",      ea_hex(f.start_ea) },
+        { "ea",      ea_hex(fei.start_ea) },
         { "flag",    flag_name },
         { "on",      on },
-        { "flags",   flags_to_names(updated != nullptr ? updated->flags : 0) },
+        { "flags",   flags_to_names(new_flags) },
         { "success", true },
     };
 }

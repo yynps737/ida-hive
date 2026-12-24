@@ -124,14 +124,24 @@ def run(args, root):
     source.mkdir()
     c_file = source / "addition.c"
     c_file.write_text(
-        "__attribute__((noinline)) int add_values(int a, int b) { return a + b; }\n"
+        "#ifdef _MSC_VER\n__declspec(noinline)\n#else\n__attribute__((noinline))\n#endif\n"
+        "int add_values(int a, int b) { return a + b; }\n"
         "int main(int argc, char **argv) { return add_values(argc, 7); }\n"
     )
-    compiler = os.environ.get("CC") or shutil.which("cc")
+    compiler = os.environ.get("CC") or shutil.which("cc") or shutil.which("cl")
     assert compiler, "a C compiler is required for the native exit fixture"
-    binary = source / ("addition space" if os.name == "nt" else "addition space \\ 中文")
-    subprocess.run([compiler, "-O0", "-o", str(binary), str(c_file)],
-                   check=True, capture_output=True, text=True, timeout=60)
+    if os.name == "nt" and Path(compiler).name.lower().startswith("cl"):
+        binary = source / "addition space.exe"
+        subprocess.run(
+            [compiler, "/nologo", "/Od", "/Zi", str(c_file),
+             f"/Fe:{binary}", f"/Fo:{source / 'addition.obj'}",
+             f"/Fd:{source / 'addition.pdb'}"],
+            check=True, capture_output=True, text=True, timeout=60,
+        )
+    else:
+        binary = source / ("addition space" if os.name == "nt" else "addition space \\ 中文")
+        subprocess.run([compiler, "-O0", "-o", str(binary), str(c_file)],
+                       check=True, capture_output=True, text=True, timeout=60)
     # The raw open must create its own private database, even when a neighbouring
     # .i64 exists. It must never load or rewrite this deliberately invalid sibling.
     Path(str(binary) + ".i64").write_bytes(b"unchanged neighbouring database sentinel\n")

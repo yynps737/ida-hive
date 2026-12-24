@@ -31,7 +31,7 @@ async fn stopping_returns_capacity_while_old_requests_still_hold_slot() {
 async fn full_queue_respects_deadline_and_cleans_pending() {
     let slot = slot();
     let (tx, _rx) = mpsc::channel(1);
-    tx.send(queued(0, "occupied\n", Duration::from_secs(60))).await.unwrap();
+    tx.send(queued(0, "occupied\n", Duration::from_mins(1))).await.unwrap();
     *slot.stdin_tx.lock().await = Some(tx);
     let start = Instant::now();
     let result = timeout(Duration::from_secs(2), slot.send_command_with_timeout(
@@ -46,7 +46,7 @@ async fn full_queue_respects_deadline_and_cleans_pending() {
 async fn queue_and_response_share_one_deadline() {
     let slot = slot();
     let (tx, mut rx) = mpsc::channel(1);
-    tx.send(queued(0, "occupied\n", Duration::from_secs(60))).await.unwrap();
+    tx.send(queued(0, "occupied\n", Duration::from_mins(1))).await.unwrap();
     *slot.stdin_tx.lock().await = Some(tx);
     let call_slot = Arc::clone(&slot);
     let start = Instant::now();
@@ -80,7 +80,7 @@ async fn cancellation_unregisters_queued_request() {
     *slot.stdin_tx.lock().await = Some(tx);
     let call_slot = Arc::clone(&slot);
     let call = tokio::spawn(async move {
-        call_slot.send_command_with_timeout("edit", serde_json::json!({}), Duration::from_secs(60)).await
+        call_slot.send_command_with_timeout("edit", serde_json::json!({}), Duration::from_mins(1)).await
     });
     let command = rx.recv().await.unwrap();
     assert!(slot.pending.lock().unwrap().contains_key(&command.id));
@@ -109,8 +109,8 @@ async fn writer_discards_expired_and_cancelled_commands() {
     let _live = register(&slot, 3);
     let (tx, rx) = mpsc::channel(3);
     tx.send(queued(1, "expired edit\n", Duration::ZERO)).await.unwrap();
-    tx.send(queued(2, "cancelled edit\n", Duration::from_secs(60))).await.unwrap();
-    tx.send(queued(3, "live edit\n", Duration::from_secs(60))).await.unwrap();
+    tx.send(queued(2, "cancelled edit\n", Duration::from_mins(1))).await.unwrap();
+    tx.send(queued(3, "live edit\n", Duration::from_mins(1))).await.unwrap();
     drop(tx);
     let (writer, mut reader) = tokio::io::duplex(1024);
     write_commands(writer, rx, Arc::clone(&slot.pending), Arc::clone(&slot.dead), Arc::clone(&slot.child)).await;
@@ -129,7 +129,7 @@ async fn partial_write_timeout_poison_closes_transport() {
     let (tx, rx) = mpsc::channel(2);
     let line = "x".repeat(1024) + "\n";
     tx.send(queued(1, &line, Duration::from_secs(1))).await.unwrap();
-    tx.send(queued(2, "must not follow a fragment\n", Duration::from_secs(60))).await.unwrap();
+    tx.send(queued(2, "must not follow a fragment\n", Duration::from_mins(1))).await.unwrap();
     drop(tx);
     // No reader drains this tiny pipe until the deadline fires mid-frame.
     let (writer, mut reader) = tokio::io::duplex(8);
@@ -149,7 +149,7 @@ async fn broken_pipe_fails_all_pending_requests() {
     let slot = slot();
     let response = register(&slot, 1);
     let (tx, rx) = mpsc::channel(1);
-    tx.send(queued(1, "ping\n", Duration::from_secs(60))).await.unwrap();
+    tx.send(queued(1, "ping\n", Duration::from_mins(1))).await.unwrap();
     drop(tx);
     let (writer, reader) = tokio::io::duplex(8);
     drop(reader);

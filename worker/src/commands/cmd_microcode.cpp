@@ -68,29 +68,29 @@ private:
     mba_t *ptr_;
 };
 
-mba_t *generate(func_t &f, mba_maturity_t level)
+mba_t *generate(ea_t func_ea, mba_maturity_t level, int timeout_ms)
 {
     if (!hexrays_available())
         throw std::runtime_error("Hex-Rays decompiler is not available");
 
+    scoped_decompiler_timeout_t timeout_guard(timeout_ms);
     hexrays_failure_t hf;
-    mba_ranges_t mbr(&f);
-    mba_t *mba = gen_microcode(mbr, &hf, nullptr, DECOMP_NO_CACHE, level);
+    decomp_ranges_t dcr(func_ea);
+    mba_t *mba = gen_microcode(dcr, &hf, nullptr, DECOMP_NO_CACHE, level);
     if (mba == nullptr)
-        throw std::runtime_error(hf.desc().empty()
-                                 ? std::string("microcode generation failed")
-                                 : std::string(hf.desc().c_str()));
+        throw std::runtime_error(format_hexrays_failure(hf, "microcode generation failed"));
     return mba;
 }
 
 // Full microcode listing for a function, one entry per basic block.
 json cmd_microcode(const json &params)
 {
-    func_t &f = require_func(params);
+    const ea_t func_ea = require_func_ea(params);
     const mba_maturity_t level = maturity_from_name(opt_str(params, "maturity"));
     const size_t max_insns = opt_limit(params, 2000);
+    const int timeout_ms = opt_decompile_timeout_ms(params);
 
-    mba_holder_t mba(generate(f, level));
+    mba_holder_t mba(generate(func_ea, level, timeout_ms));
 
     size_t emitted = 0;
     json blocks = json::array();
@@ -122,8 +122,8 @@ json cmd_microcode(const json &params)
     }
 
     return {
-        { "ea",        ea_hex(f.start_ea) },
-        { "name",      func_name_of(f.start_ea) },
+        { "ea",        ea_hex(func_ea) },
+        { "name",      func_name_of(func_ea) },
         { "maturity",  maturity_to_name(mba.get()->maturity) },
         { "blocks",    (int)mba.get()->qty },
         { "truncated", emitted >= max_insns },
@@ -134,10 +134,11 @@ json cmd_microcode(const json &params)
 // Shape only. Cheap enough to run over many functions when the listing is not needed.
 json cmd_microcode_stats(const json &params)
 {
-    func_t &f = require_func(params);
+    const ea_t func_ea = require_func_ea(params);
     const mba_maturity_t level = maturity_from_name(opt_str(params, "maturity"));
+    const int timeout_ms = opt_decompile_timeout_ms(params);
 
-    mba_holder_t mba(generate(f, level));
+    mba_holder_t mba(generate(func_ea, level, timeout_ms));
 
     int total = 0;
     int max_block = 0;
@@ -155,12 +156,12 @@ json cmd_microcode_stats(const json &params)
     }
 
     return {
-        { "ea",                 ea_hex(f.start_ea) },
-        { "name",               func_name_of(f.start_ea) },
-        { "maturity",           maturity_to_name(mba.get()->maturity) },
-        { "blocks",             (int)mba.get()->qty },
-        { "instructions",       total },
-        { "largest_block",      max_block },
+        { "ea",            ea_hex(func_ea) },
+        { "name",          func_name_of(func_ea) },
+        { "maturity",      maturity_to_name(mba.get()->maturity) },
+        { "blocks",        (int)mba.get()->qty },
+        { "instructions",  total },
+        { "largest_block", max_block },
     };
 }
 

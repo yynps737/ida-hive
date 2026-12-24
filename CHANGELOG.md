@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.0.0 — IDA 9.5.0
+
+Full native refactor targeting **IDA Pro 9.5.0** (`HexRaysSA/ida-sdk` tag `v9.5.0-release`).
+All backward compatibility for IDA 9.4 and earlier has been removed.
+
+### Breaking changes
+
+- Minimum SDK is now IDA 9.5.0 (`find_package(idasdk 9.5 REQUIRED)` and `static_assert(IDA_SDK_VERSION >= 950)`).
+- Compiler enforces zero deprecated IDA SDK calls (`/we4996` on MSVC, `-Werror=deprecated-declarations` on GCC/Clang).
+- Migrated all worker modules off deprecated APIs (`get_func`/`getn_func` → `get_func_entry_info`/`get_func_entry_info_by_num`/`get_func_start`/`get_func_ranges_ea`, `getnseg`/`get_segm_name`/`get_segm_class` → `get_segment_info_by_num`, `qflow_chart_t` → `qflow_chart_ea_t`, `decompile` → `decompile_function`, `mba_ranges_t` → `decomp_ranges_t`, `decompiler_string`/`STRTYPE_DECOMP` → `synthetic_string`/`is_synth_strtype`).
+- `save_idb` on legacy `.idb` inputs without an explicit `output_path` now writes `<stem>.i64` instead of overwriting the `.idb` with upgraded 9.5 `.i64` content.
+- `wait_analysis` worker cap raised from 600s to 3600s to match the coordinator.
+- Windows worker now reads `argv` as UTF-8 via `CommandLineToArgvW` + `WideCharToMultiByte`.
+
+### Added (103 → 123 MCP tools across 21 categories)
+
+- **Class model (`class_*`)**: `class_list`, `class_info`, `class_render`, `class_render_member` (Hex-Rays 9.5 class view API).
+- **Apple KernelCache (`kc_*`)**: `kc_status`, `kc_kexts`, `kc_locate`, `kc_kext_info`, `kc_find`, `kc_kalloc_views` (`kcu.h`).
+- **UEFI analysis (`uefi_*`)**: `uefi_status`, `uefi_modules`, `uefi_protocols`, `uefi_interfaces`, `uefi_member_xrefs`, `uefi_guid` (`uefi.h`).
+- **Licensing & listing export**: `license_info` (`license.hpp`), `export_listing` (`lines.hpp`).
+- **Recursive decompilation & synthetic strings**: `decompile_recursive`, `strings_synthetic`, plus `timeout_ms` / `recursive` on `decompile` and `timeout_ms` on `analyze_batch` / `microcode` / `microcode_stats`.
+- **Decompiler timeout control**: `IDA_MCP_DECOMPILE_TIMEOUT_MS` (default `120000` ms, `0` disables) with `MERR_TIMEOUT` error reporting; `set_decompiler_timeout()` is only called after `is_decompiler_usable()` succeeds.
+- **9.5 API enhancements**: `get_info` and `ready` include `ida_version`, `sdk_version`, and `decompiler_usable`; `xrefs_to` / `xref_query` support `exact` (`XREF_EXACT`) and report `xb.to`; `read_struct` uses `tinfo_t::get_bf_order()`; `declare_type` / `set_type` / `type_apply_batch` support `quoted_names`; `enum_upsert` wires up `bitfield` via `set_enum_is_bitmask()`; `reg_value` uses `find_regname_value_info()`; `func_flags` / `set_func_flag` add `oversized`, `fuzzy_sp`, `lumina`, `reanalyze`, `unwind`, `catch`; `index_*` adds `type_members` and `debug_names`.
+
 ## Unreleased — IDA 9.5 / macOS ARM64
 
 - Support the 9.5 kernel-owned Hex-Rays dispatcher without falsely reporting an already loaded
