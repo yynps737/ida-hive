@@ -105,7 +105,10 @@ def _mock_worker_exe():
             return _WORKER_EXE_CACHE
 
     cmd_path = tdir / "mock_worker.cmd"
-    cmd_path.write_text(f'@echo off\r\n"{sys.executable}" -u "{MOCK_WORKER}" %*\r\n', encoding="utf-8")
+    cmd_path.write_text(
+        f'@echo off\r\nchcp 65001 >nul\r\nset "PYTHONUTF8=1"\r\n"{sys.executable}" -u "{MOCK_WORKER}" %*\r\n',
+        encoding="utf-8",
+    )
     _WORKER_EXE_CACHE = str(cmd_path)
     return _WORKER_EXE_CACHE
 
@@ -120,6 +123,7 @@ class McpClient:
     def __init__(self, **env_overrides):
         env = os.environ.copy()
         env["IDA_MCP_WORKER_EXE"] = _mock_worker_exe()
+        env["PYTHONUTF8"] = "1"
         env.setdefault("RUST_LOG", "warn")
         for k, v in env_overrides.items():
             env[k] = str(v)
