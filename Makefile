@@ -13,19 +13,21 @@ ifeq ($(UNAME_S),Darwin)
   LIB_IDA      := libida.tbd
   LIB_IDALIB   := libidalib.tbd
   RPATH_FLAG   := -Wl,-rpath,@executable_path
+  LD_STRIP     := -Wl,-dead_strip
 else
   IDA_PLAT_DEF := -D__LINUX__ -D__UNIX__
   SDK_PLAT     := linux
   LIB_IDA      := libida.so
   LIB_IDALIB   := libidalib.so
   RPATH_FLAG   := -Wl,-rpath,'$$ORIGIN'
+  LD_STRIP     :=
 endif
 
 ifneq ($(strip $(IDABIN)),)
-  RPATH_FLAG += -Wl,-rpath,$(IDABIN)
+  RPATH_FLAG += -Wl,-rpath,"$(IDABIN)"
 endif
 
-SDK_SRC = $(if $(wildcard $(IDASDK)/src/include/pro.h),$(IDASDK)/src,$(IDASDK))
+SDK_SRC = $(if $(shell test -f "$(IDASDK)/src/include/pro.h" && echo yes),$(IDASDK)/src,$(IDASDK))
 LIB_DIR = $(SDK_SRC)/lib/$(SDK_ARCH)_$(SDK_PLAT)_64
 
 ifeq ($(filter arm64 aarch64,$(UNAME_M)),)
@@ -85,13 +87,13 @@ test-c11: $(BUILD)/ih_arena.o $(BUILD)/ih_buf.o $(BUILD)/ih_json.o \
 
 $(BUILD)/%.o: worker/abi/%.cpp | $(BUILD)
 	@test -n "$(IDASDK)" || (echo "IDASDK must be set" && exit 1)
-	$(CXX) $(CXXFLAGS) -isystem $(SDK_SRC)/include -isystem $(SDK_SRC) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -isystem "$(SDK_SRC)/include" -isystem "$(SDK_SRC)" -c $< -o $@
 
 worker: $(C11_OBJS) $(ASM_OBJ) $(ABI_OBJS)
 	@test -n "$(IDASDK)" || (echo "IDASDK must be set" && exit 1)
 	$(CXX) -O3 $(C11_OBJS) $(ASM_OBJ) $(ABI_OBJS) \
-		$(LIB_DIR)/$(LIB_IDALIB) $(LIB_DIR)/$(LIB_IDA) \
-		$(RPATH_FLAG) -lm -lpthread -ldl -o $(BUILD)/ida_mcp_worker
+		"$(LIB_DIR)/$(LIB_IDALIB)" "$(LIB_DIR)/$(LIB_IDA)" \
+		$(RPATH_FLAG) $(LD_STRIP) -lm -lpthread -ldl -o $(BUILD)/ida_mcp_worker
 	printf '%s\n' "$(CURDIR)/$(BUILD)/ida_mcp_worker" > $(BUILD)/worker-path.txt
 
 clean:

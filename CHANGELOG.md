@@ -53,6 +53,21 @@ Hex-Rays IDA 9.5.0 SDK).
 - Rewrote `.github/workflows/ci.yml` and `release.yml` for Linux x64, Windows x64, and macOS ARM64
   with zero Cargo and zero CMake.
 
+### macOS ARM64 Adaptation (Verified Live on macOS 27.2.1 + IDA Pro 9.5.261026)
+
+- Fixed `Makefile` quoting for macOS paths containing spaces (notably
+  `/Applications/IDA Professional 9.5.app/Contents/MacOS` in `-Wl,-rpath` and `IDASDK` includes/libs)
+  and added `-Wl,-dead_strip` on Darwin.
+- Fixed dangling `.c_str()` return warning (`-Wreturn-stack-address`) in `strtype_name()`
+  (`worker/abi/abi_data.cpp`) by returning `std::string`.
+- Added APFS case-sensitivity detection via `pathconf(_PC_CASE_SENSITIVE)` in `src/batch.rs` so
+  case-insensitive macOS volumes reject colliding batch outputs like Windows NTFS.
+- Forwarded `IDA_HIVE_IDA_PATH` / `IDABIN` into spawned worker `DYLD_LIBRARY_PATH` in `src/slot.rs`
+  on macOS so SIP-stripped environments still resolve `libidalib.dylib` and `libida.dylib`.
+- Added macOS IDA auto-detection in `scripts/build_check.sh` and cross-platform native Mach-O/ELF
+  fixture support (`char16_t` UTF-16LE, arch-aware registers/branches) in `tests/test_v3_regressions.py`.
+- Added `macos` CI job and `build-macos` release packaging job (`ida-hive-*-macos-arm64.tar.gz`).
+
 ## 2.0.0 — IDA 9.5.0
 
 Full native refactor targeting **IDA Pro 9.5.0** (`HexRaysSA/ida-sdk` tag `v9.5.0-release`).

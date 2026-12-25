@@ -11,12 +11,38 @@ pub struct OutputPlan {
     target: PathBuf,
 }
 
+#[cfg(target_os = "macos")]
+fn dir_is_case_insensitive(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn pathconf(path: *const core::ffi::c_char, name: core::ffi::c_int) -> core::ffi::c_long;
+    }
+    const PC_CASE_SENSITIVE: core::ffi::c_int = 11;
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return true;
+    };
+    let val = unsafe { pathconf(cpath.as_ptr(), PC_CASE_SENSITIVE) };
+    // pathconf returns 1 for case-sensitive volumes, 0 for case-insensitive
+    // (default APFS), and -1 on error (treat unknown conservatively as insensitive).
+    val != 1
+}
+
 fn collision_key(path: &Path) -> String {
     #[cfg(windows)]
     {
         path.to_string_lossy().to_ascii_lowercase()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        if dir_is_case_insensitive(parent) {
+            path.to_string_lossy().to_ascii_lowercase()
+        } else {
+            path.to_string_lossy().into_owned()
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         path.to_string_lossy().into_owned()
     }
@@ -169,15 +195,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn detects_case_insensitive_collisions_on_windows() {
+    fn detects_case_insensitive_collisions_on_insensitive_fs() {
         let base = std::env::temp_dir().join(format!("ida-hive-case-test-{}", uuid_v4()));
         let dir_a = base.join("a");
         let dir_b = base.join("b");
         let out_dir = base.join("out");
         std::fs::create_dir_all(&dir_a).unwrap();
         std::fs::create_dir_all(&dir_b).unwrap();
+        #[cfg(target_os = "macos")]
+        if !dir_is_case_insensitive(&out_dir) {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
         let f1 = dir_a.join("Target.bin").to_string_lossy().into_owned();
         let f2 = dir_b.join("target.bin").to_string_lossy().into_owned();
 

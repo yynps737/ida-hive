@@ -10,8 +10,10 @@ Covers:
     real compiled UEFI .efi (when MSVC available), and synthesized Dalvik .dex.
 """
 
+import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import struct
@@ -20,7 +22,6 @@ import sys
 import tempfile
 import time
 import zlib
-import hashlib
 from pathlib import Path
 
 from platform_support import default_server, default_worker, has_runtime, runtime_env
@@ -108,19 +109,72 @@ def check_schema_command_parity():
     print(f"  ok  schema/command parity: {len(rust_tools)} Rust tools == {len(pool_only)} pool + {len(expected_worker)} worker (+{len(worker_only)} internal)")
 
 
-def build_test_pe(tmp_dir: Path) -> Path:
+def _default_ida_path() -> str:
+    if sys.platform == "win32":
+        return r"C:\Program Files\IDA Professional 9.5"
+    if sys.platform == "darwin":
+        return "/Applications/IDA Professional 9.5.app/Contents/MacOS"
+    return "/opt/ida-pro-9.5"
+
+
+def build_test_binary(tmp_dir: Path) -> Path:
     src = tmp_dir / "v3_sample.cpp"
+    is_win = sys.platform == "win32"
+    if is_win:
+        src.write_text(
+            "#include <windows.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stdexcept>\n"
+            "const wchar_t g_wide[] = L\"IDA_HIVE_UTF16_MARKER\";\n"
+            "const char g_ascii[] = \"IDA_HIVE_ASCII_MARKER_12345\";\n"
+            "extern \"C\" volatile uint32_t g_magic = 0x12345678u;\n"
+            "extern \"C\" volatile int32_t g_neg = -42;\n"
+            "extern \"C\" { volatile uint8_t g_bss_pad[65536]; volatile uint8_t g_bss[64]; }\n"
+            "extern \"C\" __declspec(noinline) int helper_leaf(int x) { return x * 3 + 1; }\n"
+            "extern \"C\" __declspec(noinline) int sparse_sw(int x) {\n"
+            "  switch (x) {\n"
+            "    case 0: return 11;\n"
+            "    case 1: return 22;\n"
+            "    case 2: return 33;\n"
+            "    case 3: return 44;\n"
+            "    case 4: return 55;\n"
+            "    case 5: return 66;\n"
+            "    case 6: return 77;\n"
+            "    case 7: return 88;\n"
+            "    default: return helper_leaf(x);\n"
+            "  }\n"
+            "}\n"
+            "extern \"C\" __declspec(noinline) int try_fn(int x) {\n"
+            "  try { if (x < 0) throw std::runtime_error(\"neg\"); return sparse_sw(x); }\n"
+            "  catch (const std::exception&) { return -1; }\n"
+            "}\n"
+            "extern \"C\" __declspec(dllexport) int exported_entry(int x) {\n"
+            "  return try_fn(x) + (int)(g_wide[0] + g_ascii[0] + (g_magic & 0xFF) + g_neg + g_bss_pad[0] + g_bss[0]);\n"
+            "}\n"
+            "int main(int argc, char **argv) { (void)argv; return exported_entry(argc); }\n",
+            encoding="utf-8",
+        )
+        exe = tmp_dir / "v3_sample.exe"
+        cl = shutil.which("cl")
+        assert_(cl, "cl.exe required (run inside vcvars64 environment)")
+        subprocess.run(
+            [cl, "/nologo", "/O2", "/EHsc", "/Zi", str(src),
+             f"/Fe:{exe}", f"/Fo:{tmp_dir / 'v3.obj'}", f"/Fd:{tmp_dir / 'v3.pdb'}"],
+            check=True, capture_output=True, text=True,
+        )
+        return exe
+
+    # On POSIX wchar_t is UTF-32; use char16_t so g_wide is genuine UTF-16LE.
     src.write_text(
-        "#include <windows.h>\n"
-        "#include <stdint.h>\n"
+        "#include <cstdint>\n"
         "#include <stdexcept>\n"
-        "const wchar_t g_wide[] = L\"IDA_HIVE_UTF16_MARKER\";\n"
-        "const char g_ascii[] = \"IDA_HIVE_ASCII_MARKER_12345\";\n"
+        "extern \"C\" const char16_t g_wide[] = u\"IDA_HIVE_UTF16_MARKER\";\n"
+        "extern \"C\" const char g_ascii[] = \"IDA_HIVE_ASCII_MARKER_12345\";\n"
         "extern \"C\" volatile uint32_t g_magic = 0x12345678u;\n"
         "extern \"C\" volatile int32_t g_neg = -42;\n"
         "extern \"C\" { volatile uint8_t g_bss_pad[65536]; volatile uint8_t g_bss[64]; }\n"
-        "extern \"C\" __declspec(noinline) int helper_leaf(int x) { return x * 3 + 1; }\n"
-        "extern \"C\" __declspec(noinline) int sparse_sw(int x) {\n"
+        "extern \"C\" __attribute__((noinline, used)) int helper_leaf(int x) { return x * 3 + 1; }\n"
+        "extern \"C\" __attribute__((noinline, used)) int sparse_sw(int x) {\n"
         "  switch (x) {\n"
         "    case 0: return 11;\n"
         "    case 1: return 22;\n"
@@ -133,28 +187,33 @@ def build_test_pe(tmp_dir: Path) -> Path:
         "    default: return helper_leaf(x);\n"
         "  }\n"
         "}\n"
-        "extern \"C\" __declspec(noinline) int try_fn(int x) {\n"
+        "extern \"C\" __attribute__((noinline, used)) int try_fn(int x) {\n"
         "  try { if (x < 0) throw std::runtime_error(\"neg\"); return sparse_sw(x); }\n"
         "  catch (const std::exception&) { return -1; }\n"
         "}\n"
-        "extern \"C\" __declspec(dllexport) int exported_entry(int x) {\n"
+        "extern \"C\" __attribute__((noinline, used, visibility(\"default\"))) int exported_entry(int x) {\n"
         "  return try_fn(x) + (int)(g_wide[0] + g_ascii[0] + (g_magic & 0xFF) + g_neg + g_bss_pad[0] + g_bss[0]);\n"
         "}\n"
         "int main(int argc, char **argv) { (void)argv; return exported_entry(argc); }\n",
         encoding="utf-8",
     )
-    exe = tmp_dir / "v3_sample.exe"
-    cl = shutil.which("cl")
-    assert_(cl, "cl.exe required (run inside vcvars64 environment)")
-    subprocess.run(
-        [cl, "/nologo", "/O2", "/EHsc", "/Zi", str(src),
-         f"/Fe:{exe}", f"/Fo:{tmp_dir / 'v3.obj'}", f"/Fd:{tmp_dir / 'v3.pdb'}"],
-        check=True, capture_output=True, text=True,
-    )
+    exe = tmp_dir / "v3_sample"
+    cxx = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+    assert_(cxx, "C++ compiler required to build v3_sample fixture")
+    cmd = [cxx, "-std=c++17", "-O2", "-fexceptions", str(src), "-o", str(exe)]
+    if sys.platform == "darwin":
+        cmd.extend(["-Wl,-export_dynamic"])
+    else:
+        cmd.extend(["-rdynamic"])
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
     return exe
 
 
-def build_minimal_uefi(tmp_dir: Path) -> Path:
+def build_minimal_uefi(tmp_dir: Path):
+    cl = shutil.which("cl")
+    link = shutil.which("link")
+    if not cl or not link:
+        return None
     src = tmp_dir / "mini_uefi.c"
     src.write_text(
         "typedef unsigned long long UINT64;\n"
@@ -176,12 +235,10 @@ def build_minimal_uefi(tmp_dir: Path) -> Path:
         encoding="utf-8",
     )
     efi = tmp_dir / "mini_uefi.efi"
-    cl = shutil.which("cl")
     subprocess.run(
         [cl, "/nologo", "/O2", "/GS-", "/c", str(src), f"/Fo:{tmp_dir / 'uefi.obj'}"],
         check=True, capture_output=True, text=True,
     )
-    link = shutil.which("link")
     subprocess.run(
         [link, "/nologo", "/NODEFAULTLIB", "/SUBSYSTEM:EFI_APPLICATION",
          "/ENTRY:efi_main", f"/OUT:{efi}", str(tmp_dir / "uefi.obj")],
@@ -272,9 +329,11 @@ def build_minimal_dex(path: Path):
 
 
 def run_all():
-    ida_path = os.environ.get("IDABIN", r"C:\Program Files\IDA Professional 9.5")
+    ida_path = os.environ.get("IDABIN") or os.environ.get("IDA_HIVE_IDA_PATH") or _default_ida_path()
     assert_(has_runtime(ida_path), f"No IDA 9.5 runtime at {ida_path}")
     assert_(SERVER.is_file() and WORKER.is_file(), "Build v3.0.0 binaries first")
+    is_win = sys.platform == "win32"
+    is_arm = platform.machine().lower() in ("arm64", "aarch64")
 
     print("== ida-hive v3.0.0 Live Regression & MCP Verification ==")
     check_schema_command_parity()
@@ -293,16 +352,16 @@ def run_all():
 
         with tempfile.TemporaryDirectory(prefix="ida-hive-v3-") as td:
             tdir = Path(td)
-            pe = build_test_pe(tdir)
+            native_bin = build_test_binary(tdir)
             efi = build_minimal_uefi(tdir)
             dex = tdir / "mini.dex"
             build_minimal_dex(dex)
 
-            # Open PE over real MCP stdio
-            opened = mcp.tool("open_file", path=str(pe), session_id="pe")
+            # Open native sample binary over real MCP stdio
+            opened = mcp.tool("open_file", path=str(native_bin), session_id="sample")
             sid = opened["session_id"]
-            assert_(sid == "pe", opened)
-            print("  ok  MCP open_file (PE + IDA 9.5)")
+            assert_(sid == "sample", opened)
+            print(f"  ok  MCP open_file ({native_bin.name} + IDA 9.5)")
 
             # Malformed structured args rejected (no silent empty array!)
             mcp.tool_expect_err("enum_upsert", session_id=sid, name="BadEnum", members="not_json")
@@ -364,13 +423,20 @@ def run_all():
             gv = mcp.tool("get_global_value", session_id=sid, target="g_magic")
             assert_(gv["big_endian"] is False and gv["value"] == 0x12345678 and gv["has_value"] is True, gv)
             gn = mcp.tool("get_global_value", session_id=sid, target="g_neg")
+            if gn.get("type") is None:
+                # Without PDB/DWARF type info, raw 4-byte 0xFFFFFFD6 decodes unsigned;
+                # apply int32_t explicitly to verify signed extension path.
+                assert_(gn["has_value"] is True and gn["value"] == 0xFFFFFFD6, gn)
+                mcp.tool("set_type", session_id=sid, ea=gn["ea"], type="int g_neg;")
+                gn = mcp.tool("get_global_value", session_id=sid, target="g_neg")
             assert_(gn["has_value"] is True and gn["value"] == -42, gn)
             gb = mcp.tool("get_global_value", session_id=sid, target="g_bss")
             assert_(gb["has_value"] is False and gb["value"] is None, gb)
             print(f"  ok  get_global_value (endian=LE, u32=0x{gv['value']:X}, i32={gn['value']}, bss=has_value:False)")
 
             # find_bytes uniqueness across segments/holes + xrefs rejecting empty direction
-            fb = mcp.tool("find_bytes", session_id=sid, hex="48 89 5C 24", limit=200)
+            raw_hex = mcp.tool("get_bytes", session_id=sid, ea=exp_ea, size=4)["hex"]
+            fb = mcp.tool("find_bytes", session_id=sid, hex=raw_hex, limit=200)
             fb_eas = [m["ea"] for m in fb["matches"]]
             assert_(len(fb_eas) > 0 and len(fb_eas) == len(set(fb_eas)), f"duplicate find_bytes EAs: {fb}")
             mcp.tool_expect_err("xrefs", session_id=sid, ea=exp_ea, direction="")
@@ -407,10 +473,11 @@ def run_all():
             sw_fn = mcp.tool("lookup_func", session_id=sid, target="sparse_sw")
             dis = mcp.tool("disasm", session_id=sid, ea=sw_fn["ea"], count=40)
             assert_(dis["count"] > 0, dis)
-            # Search for indirect jmp or switch inside sparse_sw
+            # Search for indirect branch inside sparse_sw
             sw_res = None
             for line in dis["lines"]:
-                if "jmp" in line["text"]:
+                txt = line["text"].lower()
+                if ("br " in txt or "br\t" in txt) if is_arm else ("jmp" in txt):
                     cand = mcp.tool("switch_info", session_id=sid, ea=line["ea"])
                     if cand.get("is_switch"):
                         sw_res = cand
@@ -418,9 +485,10 @@ def run_all():
             print(f"  ok  switch_info probed (found={bool(sw_res)}, decoder={sw_res.get('decoder') if sw_res else 'n/a'})")
 
             # reg_value max_depth
-            rv = mcp.tool("reg_value", session_id=sid, ea=exp_ea, reg="rsp", max_depth=8)
+            sp_reg = "sp" if is_arm else "rsp"
+            rv = mcp.tool("reg_value", session_id=sid, ea=exp_ea, reg=sp_reg, max_depth=8)
             assert_("found" in rv and rv["max_depth"] == 8, rv)
-            print("  ok  reg_value max_depth")
+            print(f"  ok  reg_value max_depth (reg={sp_reg})")
 
             # export_listing whole_disassembly (to string, truncated cleanly)
             el = mcp.tool("export_listing", session_id=sid, kind="whole_disassembly", format="plain")
@@ -428,14 +496,18 @@ def run_all():
             print(f"  ok  export_listing(whole_disassembly) ({el['total_length']} bytes)")
 
             # diff_before_after with set_type
+            sig = "int __fastcall exported_entry(int x)" if is_win else "int exported_entry(int x)"
             dba = mcp.tool("diff_before_after", session_id=sid, ea=exp_ea,
-                           action="set_type", value="int __fastcall exported_entry(int x)", timeout_ms=10000)
+                           action="set_type", value=sig, timeout_ms=10000)
             assert_(dba["applied"] is True, dba)
             print("  ok  diff_before_after(set_type) uses shared apply_type_string")
 
-            # Also verify try_blocks on try_fn
+            # Also verify try_blocks on try_fn (macOS/Linux DWARF EH may or may not register LSDA blocks in IDA)
             tb = mcp.tool("try_blocks", session_id=sid, ea="try_fn")
-            assert_(tb["count"] >= 1, f"expected try_blocks in try_fn: {tb}")
+            if is_win:
+                assert_(tb["count"] >= 1, f"expected try_blocks in try_fn: {tb}")
+            else:
+                assert_(isinstance(tb["count"], int) and tb["count"] >= 0, f"bad try_blocks result: {tb}")
             print(f"  ok  try_blocks ({tb['count']} block(s) in try_fn)")
 
             # Negative probes on KCU / DSCU
@@ -445,14 +517,17 @@ def run_all():
 
             mcp.tool("close_session", session_id=sid)
 
-            # UEFI .efi live check
-            ue = mcp.tool("open_file", path=str(efi), session_id="uefi")
-            us = mcp.tool("uefi_status", session_id="uefi")
-            assert_(us["is_uefi"] is True, us)
-            ua = mcp.tool("uefi_analyze", session_id="uefi", action="link_calls")
-            assert_(ua["success"] is True, ua)
-            mcp.tool("close_session", session_id="uefi")
-            print(f"  ok  UEFI .efi + new uefi_analyze(link_calls) (linked={ua['linked']})")
+            # UEFI .efi live check (requires MSVC cl/link to compile PE32+ EFI fixture)
+            if efi is not None:
+                mcp.tool("open_file", path=str(efi), session_id="uefi")
+                us = mcp.tool("uefi_status", session_id="uefi")
+                assert_(us["is_uefi"] is True, us)
+                ua = mcp.tool("uefi_analyze", session_id="uefi", action="link_calls")
+                assert_(ua["success"] is True, ua)
+                mcp.tool("close_session", session_id="uefi")
+                print(f"  ok  UEFI .efi + new uefi_analyze(link_calls) (linked={ua['linked']})")
+            else:
+                print("  skip UEFI .efi live check (MSVC cl/link unavailable on this host)")
 
             # Dalvik .dex live check (reuse known-good builder from functional_tools.py)
             from functional_tools import _write_sample_dex

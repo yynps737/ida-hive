@@ -8,9 +8,9 @@ using namespace ih_abi;
 
 namespace {
 
-const char *strtype_name(int type)
+std::string strtype_name(int type)
 {
-    if (is_synth_strtype(type)) return synth_provider_label(get_synth_provider_id(type)).c_str();
+    if (is_synth_strtype(type)) return synth_provider_label(get_synth_provider_id(type));
     switch (get_str_type_code(type)) {
         case STRTYPE_C:      return "c";
         case STRTYPE_C_16:   return "utf16";
@@ -86,7 +86,7 @@ int ih_abi_strings(
             ih_jw_obj_begin(w);
             ih_jw_kv_ea(w, "ea", (uint64_t)si.ea);
             ih_jw_kv_u64(w, "length", (uint64_t)si.length);
-            std::string tname = is_synth_strtype(si.type) ? synth_provider_label(pid) : std::string(strtype_name(si.type));
+            std::string tname = is_synth_strtype(si.type) ? synth_provider_label(pid) : strtype_name(si.type);
             ih_jw_kv_str(w, "type", tname.c_str());
             ih_jw_kv_str(w, "text", text.c_str());
             ih_jw_kv_bool(w, "synthetic", is_syn);

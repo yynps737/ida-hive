@@ -222,6 +222,25 @@ impl Slot {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(ida_dir) = std::env::var_os("IDA_HIVE_IDA_PATH")
+                .or_else(|| std::env::var_os("IDABIN"))
+                .filter(|v| !v.is_empty())
+            {
+                let ida_str = ida_dir.to_string_lossy();
+                let current = std::env::var("DYLD_LIBRARY_PATH").unwrap_or_default();
+                let already = current.split(':').any(|entry| entry == ida_str.as_ref());
+                if !already {
+                    let next = if current.is_empty() {
+                        ida_str.into_owned()
+                    } else {
+                        format!("{ida_str}:{current}")
+                    };
+                    cmd.env("DYLD_LIBRARY_PATH", next);
+                }
+            }
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn worker '{worker_exe}': {e}"))?;

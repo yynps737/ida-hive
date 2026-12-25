@@ -52,8 +52,9 @@ Measured on Windows x64 (MSVC `19.51.36256` `/GL /LTCG /W4 /WX`, `rustc 1.97.1 -
 ## Platform Status
 
 - **Windows x64 (primary)**: Built with `scripts/build.ps1` (`rustc -D warnings` + MSVC C11 `/GL /W4 /WX` + `ml64` SSE2 + C++17 IDA 9.5 ABI shim `/GL /W4 /WX /we4996 /external:W0`, `/LTCG /OPT:REF /OPT:ICF`), **0 warnings**, `CREATE_NO_WINDOW`, immediate Job Object teardown, NTFS retry cleanup, case-insensitive batch collision checks, and verified live end-to-end across all 9 test suites against IDA Pro `9.5.261026`.
-- **Linux x64 & macOS ARM64**: `Makefile` + GAS SIMD kernels (`kernels_x64_sysv.S` / `kernels_arm64.S`) stay intact in the repo; `.github/workflows/ci.yml` runs Windows x64 and Linux x64 on every push for fast, reliable CI.
-- **Honest runtime note**: Apple `kc_*` and `dsc_*` positive runtime tests require real Apple kernelcache/dyld shared cache fixtures; on Windows plain PE fixtures only negative probes (`is_kernelcache: false`, `is_shared_cache: false`) are exercised. Real compiled `.efi` (UEFI) and Dalvik `.dex` (class model) fixtures are tested live.
+- **macOS ARM64 (verified live)**: Built with `Makefile` (`rustc 1.100.1 -D warnings` + Apple Clang 21 C11 `-Wall -Wextra -Werror` + AArch64 NEON GAS + C++17 IDA 9.5 ABI shim + `-Wl,-dead_strip`), **0 warnings**, quoted `LC_RPATH` for `/Applications/IDA Professional 9.5.app/Contents/MacOS`, coordinator `IDA_HIVE_IDA_PATH`/`IDABIN` → `DYLD_LIBRARY_PATH` forwarding (surviving SIP), APFS `_PC_CASE_SENSITIVE` batch collision checks, and verified live end-to-end against IDA Pro `9.5.261026` on macOS 27.2.1 (`ida-hive` 608 KB, `ida_mcp_worker` 379 KB; NEON speedups: `json_scan_plain` 15.64x, `hex_encode` 6.93x, `hex_decode` 8.90x; ReDoS 0.002 ms).
+- **Linux x64**: `Makefile` + GAS SSE2 kernel (`kernels_x64_sysv.S`), built and tested on every push in `.github/workflows/ci.yml` alongside Windows x64 and macOS ARM64.
+- **Honest runtime note**: Apple `kc_*` and `dsc_*` positive runtime tests require real Apple kernelcache/dyld shared cache fixtures; on plain PE/Mach-O fixtures only negative probes (`is_kernelcache: false`, `is_shared_cache: false`) are exercised. Real compiled `.efi` (UEFI) fixtures require MSVC `cl`/`link` and are skipped on non-Windows hosts; Dalvik `.dex` (class model) fixtures are tested live on all hosts.
 
 ## Tools
 
@@ -104,7 +105,14 @@ Outputs: `build\ida-hive.exe`, `build\ida_mcp_worker.exe`, `build\worker-path.tx
 ### Linux x64 / macOS ARM64
 
 ```bash
+# Linux
 make -j"$(nproc)" IDASDK=/path/to/ida-sdk-9.5/src rust test-rust test-c11 worker
+
+# macOS ARM64 (embeds LC_RPATH for IDA Pro 9.5 even when paths contain spaces)
+make -j"$(sysctl -n hw.ncpu)" \
+  IDASDK=/path/to/ida-sdk-9.5/src \
+  IDABIN="/Applications/IDA Professional 9.5.app/Contents/MacOS" \
+  rust test-rust test-c11 worker
 ```
 
 Outputs: `build/ida-hive`, `build/ida_mcp_worker`, `build/worker-path.txt`.
@@ -114,6 +122,7 @@ Outputs: `build/ida-hive`, `build/ida_mcp_worker`, `build/worker-path.txt`.
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | `IDA_MCP_WORKER_EXE` | Path to `ida_mcp_worker` binary | `ida_mcp_worker` (PATH) |
+| `IDA_HIVE_IDA_PATH` | macOS: prepended to worker `DYLD_LIBRARY_PATH` (falls back to `IDABIN`) | unset |
 | `IDA_MCP_MAX_SLOTS` | Max concurrent worker processes | `100` |
 | `IDA_MCP_OPEN_TIMEOUT` | Worker startup timeout in seconds | `600` |
 | `IDA_MCP_DECOMPILE_TIMEOUT_MS` | Default Hex-Rays timeout in ms (`0` disables) | `120000` |

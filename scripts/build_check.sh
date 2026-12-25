@@ -10,6 +10,22 @@ SDK_CACHE="${SDK_CACHE:-$ROOT/worker/.ida-sdk-cache/$SDK_TAG}"
 case "$(uname -s)" in Darwin) sdk_platform=mac ;; *) sdk_platform=linux ;; esac
 case "$(uname -m)" in arm64|aarch64) sdk_arch=arm64 ;; *) sdk_arch=x64 ;; esac
 IDABIN="${IDABIN:-}"
+if [ -z "$IDABIN" ] && [ "$sdk_platform" = "mac" ]; then
+    cfg_dir="$(python3 -c '
+import json, pathlib
+p = pathlib.Path.home() / ".idapro" / "ida-config.json"
+if p.is_file():
+    d = json.loads(p.read_text(encoding="utf-8")).get("Paths", {}).get("ida-install-dir", "")
+    if d:
+        print(pathlib.Path(d) / "Contents" / "MacOS")
+' 2>/dev/null || true)"
+    for cand in "$cfg_dir" "/Applications/IDA Professional 9.5.app/Contents/MacOS"; do
+        if [ -n "$cand" ] && [ -f "$cand/libidalib.dylib" ] && { [ -x "$cand/idat" ] || [ -x "$cand/ida" ]; }; then
+            IDABIN="$cand"
+            break
+        fi
+    done
+fi
 TEST_BINARY="${IDA_HIVE_TEST_BINARY:-/usr/bin/grep}"
 WORKER=""
 pass=0; fail=0; skip=0
@@ -32,7 +48,7 @@ if [ "${SKIP_WORKER:-0}" != "1" ]; then
         fi
         export IDASDK="$SDK_CACHE/src"
     fi
-    if make worker; then
+    if IDABIN="$IDABIN" make worker; then
         WORKER="$(cat build/worker-path.txt)"
         ok "built $WORKER"
     else
