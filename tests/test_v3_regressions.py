@@ -114,6 +114,9 @@ def _default_ida_path() -> str:
         return r"C:\Program Files\IDA Professional 9.5"
     if sys.platform == "darwin":
         return "/Applications/IDA Professional 9.5.app/Contents/MacOS"
+    for cand in (str(Path.home() / "ida-pro-9.5"), "/opt/ida-pro-9.5"):
+        if has_runtime(cand):
+            return cand
     return "/opt/ida-pro-9.5"
 
 

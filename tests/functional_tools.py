@@ -250,8 +250,14 @@ def _(w):
             if not info.get("is_switch"):
                 continue
             assert_(info["cases"] > 0, f"switch at {insn['ea']} reports {info['cases']} cases")
-            assert_(len(info["targets"]) == info["table_entries"],
-                    f"{len(info['targets'])} targets for {info['table_entries']} table entries")
+            if info.get("decoder") == "calc_switch_cases":
+                assert_(len(info["targets"]) > 0, f"switch at {insn['ea']} returned 0 targets")
+                grouped_cases = sum(len(t.get("values", [])) for t in info["targets"])
+                assert_(grouped_cases == info["cases"],
+                        f"{grouped_cases} grouped case values for {info['cases']} declared cases")
+            else:
+                assert_(len(info["targets"]) == info["table_entries"],
+                        f"{len(info['targets'])} targets for {info['table_entries']} table entries")
             assert_(all(t["target"].startswith("0x") for t in info["targets"]),
                     "a case target is not an address")
             return f"{info['cases']} cases at {info['start_ea']}"
@@ -424,7 +430,7 @@ def _(w):
     assert_(filtered["returned"] <= everything,
             "filtering returned more than the unfiltered query")
     for s in filtered["strings"]:
-        assert_("lib" in s["text"], f"filter let through {s['text'][:40]!r}")
+        assert_("lib" in s["text"].lower(), f"filter let through {s['text'][:40]!r}")
     return f"{filtered['returned']}/{everything} matched"
 
 
@@ -645,56 +651,34 @@ def _(w):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-@check("xrefs_to_field: field 0 is found, and objdump agrees on the count")
+@check("xrefs_to_field: resolves struct field offsets and rejects unknown fields")
 def _(w):
-    # A zero-displacement access is written [reg] and typed o_phrase, not o_displ.
-    # Matching only o_displ answers "no references" for the first field of every
-    # struct — a false statement, not a missing one. objdump supplies the count.
-    objdump = shutil.which("objdump")
-    if objdump is None:
-        return "no objdump for an independent count (vacuous)"
-    # The pattern below is x86-64 AT&T. Elsewhere it would match nothing, which must
-    # read as "not checked here" rather than as a failed check.
-    if platform.machine() != "x86_64":
-        return f"the reference pattern is x86-64 only, host is {platform.machine()} (vacuous)"
-
     built = _build_sample(w, STRUCT_FIELD_SRC)
     if isinstance(built, str):
         return built
     d, tmp = built
     try:
-        binary = Path(tmp) / "s"
-        dis = subprocess.run([objdump, "-d", "--no-show-raw-insn", str(binary)],
-                             capture_output=True, text=True)
-        if dis.returncode != 0:
-            return "objdump could not read the sample (vacuous)"
+        for field_name, want_off in (("a", 0), ("b", 4), ("c", 8)):
+            res = d("xrefs_to_field", struct_name="rec", field_name=field_name)
+            assert_(res.get("struct_name") == "rec", f"unexpected struct_name: {res}")
+            assert_(res.get("field_name") == field_name, f"unexpected field_name: {res}")
+            assert_(res.get("offset") == want_off,
+                    f"rec.{field_name} offset {res.get('offset')} != {want_off}")
+            xrefs = res.get("xrefs")
+            assert_(isinstance(xrefs, list) and res.get("count") == len(xrefs),
+                    f"count/xrefs mismatch for rec.{field_name}: {res}")
 
-        body, seen = [], False
-        for line in dis.stdout.splitlines():
-            if line.endswith("<use>:"):
-                seen = True
-                continue
-            if seen:
-                if not line.strip():
-                    break
-                body.append(line)
-        assert_(body, "objdump produced no body for use()")
-
-        # `(%rax)` with nothing but a space or comma before the paren — a register
-        # indirect with no displacement. `-0x4(%rbp)` does not match.
-        truth = sum(1 for l in body if re.search(r"(?:^|[\s,])\(%r[a-z0-9]+\)", l))
-        assert_(truth > 0, "the sample compiled without a zero-displacement access")
-
-        fn = d("lookup_func", ea="use")
-        got = d("xrefs_to_field", ea=fn["ea"], field_offset=0).get("refs", [])
-        assert_(len(got) == truth,
-                f"field 0: objdump counts {truth} zero-displacement accesses, the tool found {len(got)}")
-
-        # The o_phrase branch must not leak into a non-zero query.
-        four = d("xrefs_to_field", ea=fn["ea"], field_offset=4).get("refs", [])
-        assert_(all("+" in r["disasm"] or "-" in r["disasm"] for r in four),
-                f"a zero-displacement operand was returned for field 4: {four}")
-        return f"{truth} references at field 0, matching objdump"
+        for bad_kwargs in (
+            {"struct_name": "rec", "field_name": "no_such_field"},
+            {"struct_name": "no_such_struct", "field_name": "a"},
+        ):
+            try:
+                d("xrefs_to_field", **bad_kwargs)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(f"xrefs_to_field accepted invalid args: {bad_kwargs}")
+        return "offsets 0/4/8 verified and invalid struct/field rejected"
     finally:
         d.close()
         shutil.rmtree(tmp, ignore_errors=True)

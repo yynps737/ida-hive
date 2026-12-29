@@ -56,8 +56,10 @@ fn fail_pending(pending: &PendingMap, reason: &str) {
 }
 
 fn kill_child(child: &Arc<Mutex<Option<Child>>>) {
-    if let Some(c) = child.lock().expect("child lock poisoned").as_mut() {
+    let taken = child.lock().expect("child lock poisoned").take();
+    if let Some(mut c) = taken {
         let _ = c.kill();
+        let _ = c.wait();
     }
 }
 
@@ -222,14 +224,19 @@ impl Slot {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if let Some(ida_dir) = std::env::var_os("IDA_HIVE_IDA_PATH")
                 .or_else(|| std::env::var_os("IDABIN"))
                 .filter(|v| !v.is_empty())
             {
+                let var = if cfg!(target_os = "macos") {
+                    "DYLD_LIBRARY_PATH"
+                } else {
+                    "LD_LIBRARY_PATH"
+                };
                 let ida_str = ida_dir.to_string_lossy();
-                let current = std::env::var("DYLD_LIBRARY_PATH").unwrap_or_default();
+                let current = std::env::var(var).unwrap_or_default();
                 let already = current.split(':').any(|entry| entry == ida_str.as_ref());
                 if !already {
                     let next = if current.is_empty() {
@@ -237,7 +244,7 @@ impl Slot {
                     } else {
                         format!("{ida_str}:{current}")
                     };
-                    cmd.env("DYLD_LIBRARY_PATH", next);
+                    cmd.env(var, next);
                 }
             }
         }
@@ -512,12 +519,10 @@ impl Slot {
         if let Some(tx) = self.stdin_tx.take() {
             tx.close();
         }
-        {
-            let mut child = self.child.lock().expect("child lock poisoned");
-            if let Some(mut c) = child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
+        let taken = self.child.lock().expect("child lock poisoned").take();
+        if let Some(mut c) = taken {
+            let _ = c.kill();
+            let _ = c.wait();
         }
         // Drop Kill-On-Close Job Object handle immediately to reap any descendants.
         let _ = self.job.lock().expect("job lock poisoned").take();
@@ -531,10 +536,9 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.try_lock() {
-            if let Some(c) = child.as_mut() {
-                let _ = c.kill();
-            }
+        if let Some(mut c) = self.child.lock().ok().and_then(|mut child| child.take()) {
+            let _ = c.kill();
+            let _ = c.wait();
         }
         if let Ok(mut job) = self.job.try_lock() {
             let _ = job.take();
@@ -834,5 +838,41 @@ mod tests {
         assert!(err.contains("stdin write failed"));
         assert!(slot.dead.load(Ordering::SeqCst));
         assert!(slot.pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_start_reaps_child_without_leaving_zombie() {
+        let slot = make_slot();
+        let false_exe = if std::path::Path::new("/usr/bin/false").exists() {
+            "/usr/bin/false"
+        } else {
+            "/bin/false"
+        };
+        let err = slot
+            .start(false_exe, Duration::from_secs(5), &CancelToken::new())
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(slot.child.lock().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_reaps_child_process() {
+        let slot = make_slot();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        *slot.child.lock().unwrap() = Some(child);
+        drop(slot);
+        #[cfg(target_os = "linux")]
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "child pid {pid} remained as zombie after Slot::drop"
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = pid;
     }
 }

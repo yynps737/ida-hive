@@ -53,6 +53,13 @@ Hex-Rays IDA 9.5.0 SDK).
 - Rewrote `.github/workflows/ci.yml` and `release.yml` for Linux x64, Windows x64, and macOS ARM64
   with zero Cargo and zero CMake.
 
+### Linux x64 Adaptation (Verified Live on Ubuntu Linux x86_64 + IDA Pro 9.5.261026)
+
+- Forwarded `IDA_HIVE_IDA_PATH` / `IDABIN` into spawned worker `LD_LIBRARY_PATH` on Linux in `src/slot.rs`, and reaped failed-start / dropped worker `Child` handles with `.take()` + `.wait()` in `kill_child()`, `Slot::stop()`, and `Slot::drop()` to prevent `<defunct>` zombie workers.
+- Isolated the worker JSON-Lines stdout FD from `idalib` in `worker/c11/ih_proto.c` by duplicating the original stdout FD for protocol output and redirecting FD 1 (`stdout`) to `stderr`, preventing stray IDA stdout messages from corrupting `init_error` or JSON-Lines frames.
+- Added Linux `IDABIN` auto-detection (`~/.idapro/ida-config.json`, `~/ida-pro-9.5`, `/opt/ida-pro-9.5`) in `scripts/build_check.sh` and `tests/test_v3_regressions.py`.
+- Updated `tests/functional_tools.py` for v3.0.0 semantics (`switch_info` `calc_switch_cases` grouped targets, case-insensitive `strings` filtering, and `xrefs_to_field(struct_name, field_name)`), passing all 52 functional checks and all 9 gate suites on Linux x64.
+
 ### macOS ARM64 Adaptation (Verified Live on macOS 27.2.1 + IDA Pro 9.5.261026)
 
 - Fixed `Makefile` quoting for macOS paths containing spaces (notably

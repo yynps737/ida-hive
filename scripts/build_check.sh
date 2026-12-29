@@ -25,6 +25,21 @@ if p.is_file():
             break
         fi
     done
+elif [ -z "$IDABIN" ] && [ "$sdk_platform" = "linux" ]; then
+    cfg_dir="$(python3 -c '
+import json, pathlib
+p = pathlib.Path.home() / ".idapro" / "ida-config.json"
+if p.is_file():
+    d = json.loads(p.read_text(encoding="utf-8")).get("Paths", {}).get("ida-install-dir", "")
+    if d:
+        print(d)
+' 2>/dev/null || true)"
+    for cand in "${IDA_HIVE_IDA_PATH:-}" "$cfg_dir" "$HOME/ida-pro-9.5" "/opt/ida-pro-9.5"; do
+        if [ -n "$cand" ] && [ -f "$cand/libidalib.so" ] && { [ -x "$cand/idat" ] || [ -x "$cand/ida" ]; }; then
+            IDABIN="$cand"
+            break
+        fi
+    done
 fi
 TEST_BINARY="${IDA_HIVE_TEST_BINARY:-/usr/bin/grep}"
 WORKER=""

@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "ih_proto.h"
 
 #include <stdarg.h>
@@ -16,20 +20,54 @@
 #include <io.h>
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #define IH_MAX_LINE_BYTES (16u * 1024u * 1024u)
 
 static int g_stop_requested = 0;
+static FILE *g_proto_out = NULL;
 
 void ih_proto_init_stdio(void)
 {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
+    int proto_fd = _dup(_fileno(stdout));
+    if (proto_fd >= 0) {
+        _setmode(proto_fd, _O_BINARY);
+        FILE *f = _fdopen(proto_fd, "wb");
+        if (f) {
+            fflush(stdout);
+            _dup2(_fileno(stderr), _fileno(stdout));
+            g_proto_out = f;
+        } else {
+            _close(proto_fd);
+        }
+    }
+#else
+    int proto_fd = dup(STDOUT_FILENO);
+    if (proto_fd >= 0) {
+        int fd_flags = fcntl(proto_fd, F_GETFD);
+        if (fd_flags >= 0) {
+            (void)fcntl(proto_fd, F_SETFD, fd_flags | FD_CLOEXEC);
+        }
+        FILE *f = fdopen(proto_fd, "wb");
+        if (f) {
+            fflush(stdout);
+            if (dup2(STDERR_FILENO, STDOUT_FILENO) >= 0) {
+                /* Stray stdout from IDA/idalib now lands on stderr. */
+            }
+            g_proto_out = f;
+        } else {
+            close(proto_fd);
+        }
+    }
 #endif
     setvbuf(stdin, NULL, _IOFBF, 65536);
-    setvbuf(stdout, NULL, _IOFBF, 65536);
+    setvbuf(g_proto_out ? g_proto_out : stdout, NULL, _IOFBF, 65536);
 }
 
 #ifdef _WIN32
@@ -56,11 +94,12 @@ void ih_proto_request_stop(void)
 
 static void write_stdout_line(const char *data, size_t len)
 {
+    FILE *out = g_proto_out ? g_proto_out : stdout;
     if (len > 0) {
-        fwrite(data, 1, len, stdout);
+        fwrite(data, 1, len, out);
     }
-    fputc('\n', stdout);
-    fflush(stdout);
+    fputc('\n', out);
+    fflush(out);
 }
 
 void ih_send_event(const char *event_name, const char *data_json_obj)
